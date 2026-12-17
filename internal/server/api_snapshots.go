@@ -312,7 +312,7 @@ func sameSnapshot(a, b *snapshot.Manifest) bool {
 	return true
 }
 
-func forAllSourceManagersMatchingURLFilter(ctx context.Context, managers map[snapshot.SourceInfo]*sourceManager, c func(s *sourceManager, ctx context.Context) serverapi.SourceActionResponse, values url.Values) (any, *apiError) {
+func forAllSourceManagersMatchingURLFilter(ctx context.Context, managers map[snapshot.SourceInfo]*sourceManager, c func(s *sourceManager, ctx context.Context) serverapi.SourceActionResponse, values url.Values) (*serverapi.MultipleSourceActionResponse, *apiError) {
 	resp := &serverapi.MultipleSourceActionResponse{
 		Sources: map[string]serverapi.SourceActionResponse{},
 	}
@@ -337,7 +337,26 @@ func forAllSourceManagersMatchingURLFilter(ctx context.Context, managers map[sna
 }
 
 func handleUpload(ctx context.Context, rc requestContext) (any, *apiError) {
-	return forAllSourceManagersMatchingURLFilter(ctx, rc.srv.snapshotAllSourceManagers(), (*sourceManager).upload, rc.req.URL.Query())
+	if rc.srv.backupsPaused() {
+		return nil, backupsPausedError()
+	}
+
+	resp, err := forAllSourceManagersMatchingURLFilter(ctx, rc.srv.snapshotAllSourceManagers(), (*sourceManager).upload, rc.req.URL.Query())
+	if err != nil {
+		return nil, err
+	}
+
+	for src, result := range resp.Sources {
+		if !result.Success {
+			delete(resp.Sources, src)
+		}
+	}
+
+	if len(resp.Sources) == 0 {
+		return nil, backupsPausedError()
+	}
+
+	return resp, nil
 }
 
 func handleCancel(ctx context.Context, rc requestContext) (any, *apiError) {

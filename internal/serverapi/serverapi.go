@@ -21,6 +21,7 @@ import (
 // StatusResponse is the response of 'status' HTTP API command.
 type StatusResponse struct {
 	Connected                  bool           `json:"connected"`
+	UniqueID                   string         `json:"uniqueID,omitempty"`
 	ConfigFile                 string         `json:"configFile,omitempty"`
 	FormatVersion              format.Version `json:"formatVersion,omitempty"`
 	Hash                       string         `json:"hash,omitempty"`
@@ -47,7 +48,8 @@ type SourcesResponse struct {
 	// if set to true, current repository supports accessing data for other users.
 	MultiUser bool `json:"multiUser"`
 
-	Sources []*SourceStatus `json:"sources"`
+	Sources []*SourceStatus       `json:"sources"`
+	Drafts  []snapshot.SourceInfo `json:"drafts,omitempty"`
 }
 
 // SourceBackupOutcome is the latest completed backup result, retained across server restarts.
@@ -67,6 +69,7 @@ type SourceStatus struct {
 	InitialSourceType string                  `json:"initialSourceType,omitempty"`
 	Source            snapshot.SourceInfo     `json:"source"`
 	Status            string                  `json:"status"`
+	PolicyPaused      bool                    `json:"policyPaused,omitempty"`
 	SchedulingPolicy  policy.SchedulingPolicy `json:"schedule"`
 	LastSnapshot      *snapshot.Manifest      `json:"lastSnapshot,omitempty"`
 	LastSnapshotTask  *uitask.Info            `json:"lastSnapshotTask,omitempty"`
@@ -82,6 +85,7 @@ type PolicyListEntry struct {
 	ID     string              `json:"id"`
 	Target snapshot.SourceInfo `json:"target"`
 	Policy *policy.Policy      `json:"policy"`
+	Draft  bool                `json:"draft,omitempty"`
 }
 
 // PoliciesResponse is the response of 'policies' HTTP API command.
@@ -97,18 +101,21 @@ type APIErrorCode string
 
 // Supported error codes.
 const (
-	ErrorInternal           APIErrorCode = "INTERNAL"
-	ErrorAlreadyConnected   APIErrorCode = "ALREADY_CONNECTED"
-	ErrorAlreadyInitialized APIErrorCode = "ALREADY_INITIALIZED"
-	ErrorInvalidPassword    APIErrorCode = "INVALID_PASSWORD"
-	ErrorInvalidToken       APIErrorCode = "INVALID_TOKEN"
-	ErrorMalformedRequest   APIErrorCode = "MALFORMED_REQUEST"
-	ErrorNotConnected       APIErrorCode = "NOT_CONNECTED"
-	ErrorNotFound           APIErrorCode = "NOT_FOUND"
-	ErrorNotInitialized     APIErrorCode = "NOT_INITIALIZED"
-	ErrorPathNotFound       APIErrorCode = "PATH_NOT_FOUND"
-	ErrorStorageConnection  APIErrorCode = "STORAGE_CONNECTION"
-	ErrorAccessDenied       APIErrorCode = "ACCESS_DENIED"
+	ErrorInternal             APIErrorCode = "INTERNAL"
+	ErrorAlreadyConnected     APIErrorCode = "ALREADY_CONNECTED"
+	ErrorAlreadyInitialized   APIErrorCode = "ALREADY_INITIALIZED"
+	ErrorInvalidPassword      APIErrorCode = "INVALID_PASSWORD"
+	ErrorInvalidToken         APIErrorCode = "INVALID_TOKEN"
+	ErrorMalformedRequest     APIErrorCode = "MALFORMED_REQUEST"
+	ErrorNotConnected         APIErrorCode = "NOT_CONNECTED"
+	ErrorNotFound             APIErrorCode = "NOT_FOUND"
+	ErrorNotInitialized       APIErrorCode = "NOT_INITIALIZED"
+	ErrorPathNotFound         APIErrorCode = "PATH_NOT_FOUND"
+	ErrorStorageConnection    APIErrorCode = "STORAGE_CONNECTION"
+	ErrorAccessDenied         APIErrorCode = "ACCESS_DENIED"
+	ErrorBackupsPaused        APIErrorCode = "BACKUPS_PAUSED"
+	ErrorDraftConflict        APIErrorCode = "DRAFT_CONFLICT"
+	ErrorRepositoryIDMismatch APIErrorCode = "REPOSITORY_ID_MISMATCH"
 )
 
 // ErrorResponse represents error response.
@@ -137,8 +144,10 @@ type CreateRepositoryRequest struct {
 
 // CheckRepositoryExistsRequest returns success if a repository exists in a given storage, ErrorNotInitialized if not.
 type CheckRepositoryExistsRequest struct {
-	Storage  blob.ConnectionInfo `json:"storage"`
-	Password string              `json:"password,omitempty"` // optional password to validate
+	Storage          blob.ConnectionInfo `json:"storage"`
+	ExpectedUniqueID []byte              `json:"expectedUniqueID,omitempty"`
+	Password         string              `json:"password,omitempty"`  // optional password to validate
+	ProbeOnly        bool                `json:"probeOnly,omitempty"` // do not migrate legacy blobs or create directories
 }
 
 // CheckRepositoryExistsResponse contains the repository blob data when a repository exists.
@@ -149,6 +158,7 @@ type CheckRepositoryExistsResponse struct {
 // ConnectRepositoryRequest contains request to connect to a repository.
 type ConnectRepositoryRequest struct {
 	Storage             blob.ConnectionInfo `json:"storage"`
+	ExpectedUniqueID    []byte              `json:"expectedUniqueID,omitempty"` // a pinned import always waits for the actual connection
 	Password            string              `json:"password"`
 	Token               string              `json:"token"` // when set, overrides Storage and Password
 	APIServer           *repo.APIServerInfo `json:"apiServer"`

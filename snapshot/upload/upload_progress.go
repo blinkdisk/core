@@ -211,7 +211,10 @@ type CountingUploadProgress struct {
 
 // UploadStarted implements UploadProgress.
 func (p *CountingUploadProgress) UploadStarted() {
-	// reset counters to all-zero values.
+	// Source status can already call Snapshot before the upload workers start.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	p.counters = Counters{}
 }
 

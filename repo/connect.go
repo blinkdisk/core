@@ -1,13 +1,13 @@
 package repo
 
 import (
+	"bytes"
 	"context"
 	"os"
 
 	"github.com/pkg/errors"
 
 	"github.com/kopia/kopia/internal/atomicfile"
-	"github.com/kopia/kopia/internal/gather"
 	"github.com/kopia/kopia/internal/ospath"
 	"github.com/kopia/kopia/repo/blob"
 	"github.com/kopia/kopia/repo/content"
@@ -19,11 +19,17 @@ type ConnectOptions struct {
 	ClientOptions
 
 	content.CachingOptions
+
+	// When provided, require the same repository on this and future opens.
+	ExpectedUniqueID []byte
 }
 
 // ErrRepositoryNotInitialized is returned when attempting to connect to repository that has not
 // been initialized.
 var ErrRepositoryNotInitialized = errors.New("repository not initialized in the provided storage")
+
+// ErrRepositoryIDMismatch means the storage no longer contains the repository selected by the user.
+var ErrRepositoryIDMismatch = errors.New("repository ID does not match the selected repository")
 
 // Connect connects to the repository in the specified storage and persists the configuration and credentials in the file provided.
 func Connect(ctx context.Context, configFile string, st blob.Storage, password string, opt *ConnectOptions) error {
@@ -31,35 +37,25 @@ func Connect(ctx context.Context, configFile string, st blob.Storage, password s
 		opt = &ConnectOptions{}
 	}
 
-	var formatBytes gather.WriteBuffer
-	defer formatBytes.Close()
-
-	if err := st.GetBlob(ctx, format.KopiaRepositoryBlobID, 0, -1, &formatBytes); err != nil {
-		if errors.Is(err, blob.ErrBlobNotFound) {
-			format.MigrateLegacyBlobIDs(ctx, st)
-
-			if err := st.GetBlob(ctx, format.KopiaRepositoryBlobID, 0, -1, &formatBytes); err != nil {
-				if errors.Is(err, blob.ErrBlobNotFound) {
-					return ErrRepositoryNotInitialized
-				}
-
-				return errors.Wrap(err, "unable to read format blob")
-			}
-		} else {
-			return errors.Wrap(err, "unable to read format blob")
-		}
+	// For imports, check the selected identity before setup. Open will carry
+	// out any legacy migration and check the actual identity again.
+	f, err := format.ReadRepositoryJSON(ctx, st, len(opt.ExpectedUniqueID) > 0)
+	if errors.Is(err, blob.ErrBlobNotFound) {
+		return ErrRepositoryNotInitialized
 	}
-
-	f, err := format.ParseKopiaRepositoryJSON(formatBytes.ToByteSlice())
 	if err != nil {
 		//nolint:wrapcheck
 		return err
+	}
+	if len(opt.ExpectedUniqueID) > 0 && !bytes.Equal(opt.ExpectedUniqueID, f.UniqueID) {
+		return ErrRepositoryIDMismatch
 	}
 
 	var lc LocalConfig
 
 	ci := st.ConnectionInfo()
 	lc.Storage = &ci
+	lc.ExpectedUniqueID = opt.ExpectedUniqueID
 	lc.ClientOptions = opt.ApplyDefaults(ctx, "Repository in "+st.DisplayName())
 
 	if err = setupCachingOptionsWithDefaults(ctx, configFile, &lc, &opt.CachingOptions, f.UniqueID); err != nil {
