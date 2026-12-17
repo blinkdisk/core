@@ -71,7 +71,7 @@ func handleSourcesCreate(ctx context.Context, rc requestContext) (any, *apiError
 
 	req.Path = ospath.ResolveUserFriendlyPath(req.Path, true)
 
-	_, err := os.Stat(req.Path)
+	_, err := os.Lstat(req.Path)
 	if os.IsNotExist(err) {
 		return nil, requestError(serverapi.ErrorPathNotFound, "path does not exist")
 	}

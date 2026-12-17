@@ -3,6 +3,7 @@ package server_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -18,6 +19,54 @@ import (
 	"github.com/kopia/kopia/snapshot"
 	"github.com/kopia/kopia/snapshot/policy"
 )
+
+func TestDanglingSymlinkSource(t *testing.T) {
+	ctx, env := repotesting.NewEnvironment(t, repotesting.FormatNotImportant)
+	cli := draftClient(t, ctx, env)
+
+	for _, mode := range []string{"direct", "draft"} {
+		t.Run(mode, func(t *testing.T) {
+			src := env.LocalPathSourceInfo(filepath.Join(testutil.TempDirectory(t), "link"))
+			const target = "missing target"
+			err := os.Symlink(target, src.Path)
+			if err != nil && runtime.GOOS == "windows" {
+				t.Skipf("symlink creation unavailable: %v", err)
+			}
+			require.NoError(t, err)
+
+			p := &policy.Policy{
+				InitialSourceType: "symlink",
+				SchedulingPolicy:  policy.SchedulingPolicy{Manual: policy.NewOptionalBool(true)},
+			}
+			if mode == "draft" {
+				q := draftQuery(src)
+				require.NoError(t, cli.Post(ctx, "policy/draft"+q, p, nil))
+				require.NoError(t, cli.Post(ctx, "policy/draft/activate"+q, p, nil))
+			} else {
+				mustCreateSource(t, cli, src.Path, p)
+			}
+
+			_, err = serverapi.UploadSnapshots(ctx, cli, &src)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				res, err := serverapi.ListSources(ctx, cli, &src)
+				return err == nil && len(res.Sources) == 1 && res.Sources[0].LastSnapshot != nil
+			}, 5*time.Second, 20*time.Millisecond)
+
+			list, err := serverapi.ListSnapshots(ctx, cli, src, true)
+			require.NoError(t, err)
+			require.Len(t, list.Snapshots, 1)
+			snap := list.Snapshots[0]
+			require.Empty(t, snap.IncompleteReason)
+			require.Equal(t, snapshot.EntryTypeSymlink, snap.RootEntryType)
+			require.NotNil(t, snap.Summary)
+			require.Equal(t, int64(1), snap.Summary.TotalSymlinkCount)
+			data, err := serverapi.GetObject(ctx, cli, snap.RootEntry)
+			require.NoError(t, err)
+			require.Equal(t, target, string(data))
+		})
+	}
+}
 
 func TestSnapshotCounters(t *testing.T) {
 	ctx, env := repotesting.NewEnvironment(t, repotesting.FormatNotImportant)

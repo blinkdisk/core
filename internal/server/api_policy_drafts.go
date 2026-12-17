@@ -140,7 +140,7 @@ func writeDraft(ctx context.Context, rc requestContext, activate bool) (any, *ap
 
 		// Only the explicit Add action can register a draft's path. Save the
 		// final form (including unsaved exclusions) and discard the draft together.
-		if _, err := os.Stat(target.Path); err != nil {
+		if _, err := os.Lstat(target.Path); err != nil {
 			return err
 		}
 		if err := policy.SetPolicy(ctx, w, target, p); err != nil {
