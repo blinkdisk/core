@@ -25,6 +25,7 @@ type Policy struct {
 	Name                      string                    `json:"name,omitempty"`
 	Emoji                     string                    `json:"emoji,omitempty"`
 	InitialSourceType         string                    `json:"initialSourceType,omitempty"`
+	Paused                    bool                      `json:"paused,omitempty"`
 	RetentionPolicy           RetentionPolicy           `json:"retention,omitempty"`
 	FilesPolicy               FilesPolicy               `json:"files,omitempty"`
 	ErrorHandlingPolicy       ErrorHandlingPolicy       `json:"errorHandling,omitempty"`
@@ -42,6 +43,7 @@ type Policy struct {
 // Definition corresponds 1:1 to Policy and each field specifies the snapshot.SourceInfo
 // where a particular policy field was specified.
 type Definition struct {
+	Paused                    snapshot.SourceInfo                 `json:"paused,omitempty"`
 	RetentionPolicy           RetentionPolicyDefinition           `json:"retention,omitempty"`
 	FilesPolicy               FilesPolicyDefinition               `json:"files,omitempty"`
 	ErrorHandlingPolicy       ErrorHandlingPolicyDefinition       `json:"errorHandling,omitempty"`

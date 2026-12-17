@@ -17,6 +17,18 @@ func MergePolicies(policies []*Policy, si snapshot.SourceInfo) (*Policy, *Defini
 
 	merged.Labels = LabelsForSource(si)
 
+	// Holds are independent of settings inheritance, including NoParent.
+	// A paused path is one backup source, not a subtree exclusion.
+	for i := len(policies) - 1; i >= 0; i-- {
+		if p := policies[i]; p.Paused {
+			if target := p.Target(); target.Path == "" || target == si {
+				merged.Paused = true
+				def.Paused = target
+				break
+			}
+		}
+	}
+
 	for _, p := range policies {
 		if p.Name != "" && merged.Name == "" {
 			merged.Name = p.Name

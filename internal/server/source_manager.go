@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,6 +50,7 @@ type sourceManager struct {
 	closed           chan struct{}
 	snapshotRequests chan struct{}
 	wg               sync.WaitGroup
+	refreshMutex     sync.Mutex
 
 	// +checklocks:sourceMutex
 	name string
@@ -75,6 +77,18 @@ type sourceManager struct {
 	// +checklocks:sourceMutex
 	paused bool
 	// +checklocks:sourceMutex
+	policyPaused bool
+	// +checklocks:sourceMutex
+	backupPause string
+	// +checklocks:sourceMutex
+	queued snapshotRequest
+	// +checklocks:sourceMutex
+	interruptible bool
+	// +checklocks:sourceMutex
+	interrupted bool
+	// +checklocks:sourceMutex
+	resumePending bool
+	// +checklocks:sourceMutex
 	currentTask string
 	// +checklocks:sourceMutex
 	lastSnapshotTask *uitask.Info
@@ -99,11 +113,23 @@ func (s *sourceManager) Status() *serverapi.SourceStatus {
 		InitialSourceType: s.initialSourceType,
 		Source:            s.src,
 		Status:            s.state,
+		PolicyPaused:      s.policyPaused,
 		NextSnapshotTime:  s.nextSnapshotTime,
 		SchedulingPolicy:  s.pol,
 		LastSnapshot:      s.lastSnapshot,
 		LastSnapshotTask:  s.lastSnapshotTask,
 		LastBackupOutcome: s.lastBackupOutcome,
+	}
+
+	if s.policyPaused {
+		st.Status = "PAUSED"
+		st.NextSnapshotTime = nil
+	} else if st.Status == "IDLE" || st.Status == "PENDING" {
+		if s.paused || s.backupPause == pauseAll {
+			st.Status = "PAUSED"
+		} else if s.backupPause == pauseScheduled && s.queued != manualSnapshot {
+			st.Status = "IDLE"
+		}
 	}
 
 	if st.Status == "UPLOADING" {
@@ -130,29 +156,15 @@ func (s *sourceManager) setStatus(stat string) {
 	s.state = stat
 }
 
-func (s *sourceManager) isPaused() bool {
-	s.sourceMutex.RLock()
-	defer s.sourceMutex.RUnlock()
-
-	return s.paused
-}
-
 func (s *sourceManager) getNextSnapshotTime() (time.Time, bool) {
 	s.sourceMutex.RLock()
 	defer s.sourceMutex.RUnlock()
 
-	if s.nextSnapshotTime == nil {
+	if s.nextSnapshotTime == nil || s.paused || s.policyPaused || s.queued != noSnapshot || s.currentTask != "" {
 		return time.Time{}, false
 	}
 
 	return *s.nextSnapshotTime, true
-}
-
-func (s *sourceManager) setCurrentTaskID(taskID string) {
-	s.sourceMutex.Lock()
-	defer s.sourceMutex.Unlock()
-
-	s.currentTask = taskID
 }
 
 func (s *sourceManager) finishSnapshotTask(ctx context.Context, manifest *snapshot.Manifest) {
@@ -179,18 +191,16 @@ func (s *sourceManager) setNextSnapshotTime(t time.Time) {
 	s.nextSnapshotTime = &t
 }
 
-func (s *sourceManager) currentUploader() *upload.Uploader {
-	s.sourceMutex.RLock()
-	defer s.sourceMutex.RUnlock()
-
-	return s.uploader
-}
-
 func (s *sourceManager) setUploader(u *upload.Uploader) {
 	s.sourceMutex.Lock()
 	defer s.sourceMutex.Unlock()
 
 	s.uploader = u
+	if u == nil {
+		s.interruptible = false
+	} else if s.interrupted {
+		u.Cancel()
+	}
 }
 
 func (s *sourceManager) start(ctx context.Context, isLocal bool) {
@@ -201,11 +211,16 @@ func (s *sourceManager) start(ctx context.Context, isLocal bool) {
 
 	s.sourceMutex.Lock()
 	s.lastBackupOutcome = outcome
+	s.isReadOnly = !isLocal
 	s.sourceMutex.Unlock()
 
 	s.refreshStatus(ctx)
 
-	go s.run(ctx, isLocal)
+	if isLocal {
+		s.loadResumeMarker(ctx)
+	}
+
+	s.wg.Go(func() { s.run(ctx, isLocal) })
 }
 
 func (s *sourceManager) run(ctx context.Context, isLocal bool) {
@@ -215,9 +230,6 @@ func (s *sourceManager) run(ctx context.Context, isLocal bool) {
 	s.setStatus("INITIALIZING")
 	defer s.setStatus("STOPPED")
 
-	s.wg.Add(1)
-	defer s.wg.Done()
-
 	if isLocal {
 		s.runLocal(ctx)
 	} else {
@@ -226,11 +238,7 @@ func (s *sourceManager) run(ctx context.Context, isLocal bool) {
 }
 
 func (s *sourceManager) runLocal(ctx context.Context) {
-	if s.isPaused() {
-		s.setStatus("PAUSED")
-	} else {
-		s.setStatus("IDLE")
-	}
+	s.setStatus("IDLE")
 
 	for {
 		select {
@@ -238,31 +246,42 @@ func (s *sourceManager) runLocal(ctx context.Context) {
 			return
 
 		case <-s.snapshotRequests:
-			if s.isPaused() {
-				s.setStatus("PAUSED")
-
+			s.sourceMutex.Lock()
+			if !s.readyLocked() {
+				s.sourceMutex.Unlock()
 				continue
 			}
 
-			s.setStatus("PENDING")
+			s.state = "PENDING"
+			s.sourceMutex.Unlock()
 
 			userLog(ctx).Debugw("snapshotting", "source", s.src)
 
 			var manifest snapshot.Manifest
+			var started bool
 
 			err := s.server.runSnapshotTask(ctx, s.src, func(ctx context.Context, ctrl uitask.Controller, result *notifydata.ManifestWithError) error {
+				started = s.beginSnapshot(ctx, ctrl.CurrentTaskID())
+				if !started {
+					return errBackupDeferred
+				}
+
 				err := s.snapshotInternal(ctx, ctrl, result)
 				manifest = result.Manifest
+
+				if s.endSnapshot() {
+					return errBackupDeferred
+				}
 
 				return err
 			})
 			s.finishSnapshotTask(ctx, &manifest)
 
-			if err != nil {
+			if err != nil && !errors.Is(err, errBackupDeferred) {
 				userLog(ctx).Errorf("snapshot error: %v", err)
 
 				s.backoffBeforeNextSnapshot()
-			} else {
+			} else if started {
 				s.refreshStatus(ctx)
 			}
 
@@ -289,44 +308,42 @@ func (s *sourceManager) isRunningReadOnly() bool {
 }
 
 func (s *sourceManager) runReadOnly() {
-	s.sourceMutex.Lock()
-	s.isReadOnly = true
-	s.sourceMutex.Unlock()
 	s.setStatus("REMOTE")
 
 	// wait until closed
 	<-s.closed
 }
 
-func (s *sourceManager) scheduleSnapshotNow() {
-	s.sourceMutex.Lock()
-	defer s.sourceMutex.Unlock()
-
-	// next snapshot time will be recalculated by refreshStatus()
-	s.nextSnapshotTime = nil
-
-	select {
-	case s.snapshotRequests <- struct{}{}: // scheduled snapshot
-	default: // already scheduled
-	}
-}
-
 func (s *sourceManager) upload(ctx context.Context) serverapi.SourceActionResponse {
 	userLog(ctx).Infof("upload triggered via API: %v", s.src)
-	s.scheduleSnapshotNow()
 
-	return serverapi.SourceActionResponse{Success: true}
+	return serverapi.SourceActionResponse{Success: s.requestSnapshot(ctx)}
 }
 
 func (s *sourceManager) cancel(ctx context.Context) serverapi.SourceActionResponse {
 	userLog(ctx).Debugw("cancel triggered via API", "source", s.src)
 
-	if u := s.currentUploader(); u != nil {
-		userLog(ctx).Info("canceling current upload")
-		u.Cancel()
-	}
+	s.sourceMutex.Lock()
+	s.cancelActiveLocked()
+	s.sourceMutex.Unlock()
 
 	return serverapi.SourceActionResponse{Success: true}
+}
+
+// A canceled file upload can return an error instead of an incomplete
+// manifest. Mark its task canceled so neither form generates a failure.
+// +checklocks:s.sourceMutex
+func (s *sourceManager) cancelActiveLocked() {
+	if !s.interruptible {
+		return
+	}
+
+	s.interrupted = true
+	s.interruptible = false
+	s.server.taskManager().CancelTask(s.currentTask)
+	if s.uploader != nil {
+		s.uploader.Cancel()
+	}
 }
 
 func (s *sourceManager) pause(ctx context.Context) serverapi.SourceActionResponse {
@@ -334,12 +351,8 @@ func (s *sourceManager) pause(ctx context.Context) serverapi.SourceActionRespons
 
 	s.sourceMutex.Lock()
 	s.paused = true
+	s.cancelActiveLocked()
 	s.sourceMutex.Unlock()
-
-	if u := s.currentUploader(); u != nil {
-		userLog(ctx).Info("canceling current upload")
-		u.Cancel()
-	}
 
 	s.server.refreshScheduler("source paused")
 
@@ -350,7 +363,11 @@ func (s *sourceManager) resume(ctx context.Context) serverapi.SourceActionRespon
 	userLog(ctx).Debugw("resume triggered via API", "source", s.src)
 
 	s.sourceMutex.Lock()
+	if s.paused && s.nextSnapshotTime == nil {
+		s.nextSnapshotTime = s.findClosestNextSnapshotTimeReadLocked()
+	}
 	s.paused = false
+	s.wakeLocked()
 	s.sourceMutex.Unlock()
 
 	s.server.refreshScheduler("source unpaused")
@@ -358,12 +375,11 @@ func (s *sourceManager) resume(ctx context.Context) serverapi.SourceActionRespon
 	return serverapi.SourceActionResponse{Success: true}
 }
 
-func (s *sourceManager) stop(ctx context.Context) {
-	if u := s.currentUploader(); u != nil {
-		userLog(ctx).Infow("canceling current upload", "src", s.src)
-		u.Cancel()
-	}
+func (s *sourceManager) stop(_ context.Context) {
+	s.sourceMutex.Lock()
+	defer s.sourceMutex.Unlock()
 
+	s.cancelActiveLocked()
 	close(s.closed)
 }
 
@@ -372,19 +388,6 @@ func (s *sourceManager) waitUntilStopped() {
 }
 
 func (s *sourceManager) snapshotInternal(ctx context.Context, ctrl uitask.Controller, result *notifydata.ManifestWithError) error {
-	s.setStatus("UPLOADING")
-
-	s.setCurrentTaskID(ctrl.CurrentTaskID())
-
-	// check if we got closed while waiting on semaphore
-	select {
-	case <-s.closed:
-		userLog(ctx).Infof("not snapshotting %v because source manager is shutting down", s.src)
-		return nil
-
-	default:
-	}
-
 	localEntry, err := localfs.NewEntry(s.src.Path)
 	if err != nil {
 		return errors.Wrap(err, "unable to create local filesystem")
@@ -419,6 +422,15 @@ func (s *sourceManager) snapshotInternal(ctx context.Context, ctrl uitask.Contro
 		policyTree, err := policy.TreeForSource(ctx, w, s.src)
 		if err != nil {
 			return errors.Wrap(err, "unable to create policy getter")
+		}
+
+		// The writer may already see a hold that arrived after this task
+		// acquired its slot and before the next repository refresh.
+		if policyTree.EffectivePolicy().Paused {
+			s.sourceMutex.Lock()
+			s.setPolicyPausedLocked(ctx, true)
+			s.sourceMutex.Unlock()
+			return nil
 		}
 
 		// set up progress that will keep counters and report to the uitask.
@@ -489,6 +501,11 @@ func (s *sourceManager) findClosestNextSnapshotTimeReadLocked() *time.Time {
 }
 
 func (s *sourceManager) refreshStatus(ctx context.Context) {
+	// A post-upload refresh and a policy change can run concurrently.
+	// Never let an earlier repository read undo a newer hold.
+	s.refreshMutex.Lock()
+	defer s.refreshMutex.Unlock()
+
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
 
@@ -496,6 +513,12 @@ func (s *sourceManager) refreshStatus(ctx context.Context) {
 	if err != nil {
 		s.setStatus("FAILED")
 		return
+	}
+
+	if pol.Paused {
+		s.sourceMutex.Lock()
+		s.setPolicyPausedLocked(ctx, true)
+		s.sourceMutex.Unlock()
 	}
 
 	snapshots, err := snapshot.ListSnapshots(ctx, s.rep, s.src)
@@ -510,7 +533,6 @@ func (s *sourceManager) refreshStatus(ctx context.Context) {
 	s.name = pol.Name
 	s.emoji = pol.Emoji
 	s.initialSourceType = pol.InitialSourceType
-	s.pol = pol.SchedulingPolicy
 	s.manifestsSinceLastCompleteSnapshot = nil
 	s.lastCompleteSnapshot = nil
 
@@ -530,11 +552,32 @@ func (s *sourceManager) refreshStatus(ctx context.Context) {
 		s.lastSnapshot = nil
 	}
 
+	s.refreshScheduleLocked(pol.SchedulingPolicy)
+	s.setPolicyPausedLocked(ctx, pol.Paused)
+}
+
+// +checklocks:s.sourceMutex
+func (s *sourceManager) refreshScheduleLocked(schedule policy.SchedulingPolicy) {
+	changed := !reflect.DeepEqual(s.pol, schedule)
+	s.pol = schedule
+
+	if changed && s.queued == automaticSnapshot && !s.resumePending {
+		s.queued = noSnapshot
+	}
+
 	if s.paused {
 		s.nextSnapshotTime = nil
-	} else {
-		s.nextSnapshotTime = s.findClosestNextSnapshotTimeReadLocked()
+		return
 	}
+
+	// A periodic repository refresh must not move a deferred fixed-time
+	// backup to tomorrow. A new policy or intervening backup supersedes it.
+	if due := s.nextSnapshotTime; (s.backupPause != pauseOff || s.policyPaused) && due != nil && !changed &&
+		!due.After(clock.Now()) && (s.lastCompleteSnapshot == nil || s.lastCompleteSnapshot.StartTime.ToTime().Before(*due)) {
+		return
+	}
+
+	s.nextSnapshotTime = s.findClosestNextSnapshotTimeReadLocked()
 }
 
 type uitaskProgress struct {
@@ -654,6 +697,7 @@ func (t *uitaskProgress) EstimationParameters() upload.EstimationParameters {
 	return t.p.EstimationParameters()
 }
 
+// +checklocksread:server.serverMutex
 func newSourceManager(src snapshot.SourceInfo, server *Server, rep repo.Repository) *sourceManager {
 	var repositoryID []byte
 	if direct, ok := rep.(repo.DirectRepository); ok {
@@ -662,6 +706,7 @@ func newSourceManager(src snapshot.SourceInfo, server *Server, rep repo.Reposito
 
 	m := &sourceManager{
 		src:              src,
+		backupPause:      server.backupPause,
 		rep:              rep,
 		server:           server,
 		state:            "UNKNOWN",
@@ -670,6 +715,7 @@ func newSourceManager(src snapshot.SourceInfo, server *Server, rep repo.Reposito
 		progress:         &upload.CountingUploadProgress{},
 		outcomeStore:     newSourceBackupOutcomeStore(server.options.ConfigFile, repositoryID, src),
 	}
+	m.outcomeStore.events = server.options.BackupEventWriter
 
 	return m
 }

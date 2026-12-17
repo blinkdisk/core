@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/pkg/errors"
 
-	"github.com/kopia/kopia/internal/gather"
 	"github.com/kopia/kopia/internal/passwordpersist"
 	"github.com/kopia/kopia/internal/serverapi"
 	"github.com/kopia/kopia/repo"
@@ -29,11 +29,15 @@ import (
 const syncConnectWaitTime = 5 * time.Second
 
 func handleRepoStatus(_ context.Context, rc requestContext) (any, *apiError) {
+	return repoStatus(rc), nil
+}
+
+func repoStatus(rc requestContext) *serverapi.StatusResponse {
 	if rc.rep == nil {
 		return &serverapi.StatusResponse{
 			Connected:      false,
 			InitRepoTaskID: rc.srv.getInitRepositoryTaskID(),
-		}, nil
+		}
 	}
 
 	dr, ok := rc.rep.(repo.DirectRepository)
@@ -56,7 +60,7 @@ func handleRepoStatus(_ context.Context, rc requestContext) (any, *apiError) {
 			Storage:                    dr.BlobReader().ConnectionInfo().Type,
 			ClientOptions:              dr.ClientOptions(),
 			SupportsContentCompression: dr.ContentReader().SupportsContentCompression(),
-		}, nil
+		}
 	}
 
 	type remoteRepository interface {
@@ -74,7 +78,7 @@ func handleRepoStatus(_ context.Context, rc requestContext) (any, *apiError) {
 		result.SupportsContentCompression = rr.SupportsContentCompression()
 	}
 
-	return result, nil
+	return result
 }
 
 func maybeDecodeToken(req *serverapi.ConnectRepositoryRequest) *apiError {
@@ -171,37 +175,31 @@ func handleRepoExists(ctx context.Context, rc requestContext) (any, *apiError) {
 		return nil, unableToDecodeRequest(err)
 	}
 
+	probeOnly := req.ProbeOnly || req.ExpectedUniqueID != nil
+	if probeOnly {
+		requireExistingStorage(req.Storage)
+	}
+
 	st, err := blob.NewStorage(ctx, req.Storage, false)
+	if probeOnly && errors.Is(err, blob.ErrBlobNotFound) {
+		return nil, requestError(serverapi.ErrorNotInitialized, "repository not initialized")
+	}
 	if err != nil {
 		return nil, internalServerError(err)
 	}
 
 	defer st.Close(ctx) //nolint:errcheck
 
-	var tmp gather.WriteBuffer
-	defer tmp.Close()
-
-	if err := st.GetBlob(ctx, format.KopiaRepositoryBlobID, 0, -1, &tmp); err != nil {
-		if errors.Is(err, blob.ErrBlobNotFound) {
-			format.MigrateLegacyBlobIDs(ctx, st)
-
-			if err := st.GetBlob(ctx, format.KopiaRepositoryBlobID, 0, -1, &tmp); err != nil {
-				if errors.Is(err, blob.ErrBlobNotFound) {
-					return nil, requestError(serverapi.ErrorNotInitialized, "repository not initialized")
-				}
-
-				return nil, internalServerError(err)
-			}
-		} else {
-			return nil, internalServerError(err)
-		}
+	repoJSON, err := format.ReadRepositoryJSON(ctx, st, probeOnly)
+	if errors.Is(err, blob.ErrBlobNotFound) {
+		return nil, requestError(serverapi.ErrorNotInitialized, "repository not initialized")
+	}
+	if err != nil {
+		return nil, internalServerError(err)
 	}
 
-	blobData := tmp.ToByteSlice()
-
-	var repoJSON format.KopiaRepositoryJSON
-	if err := json.Unmarshal(blobData, &repoJSON); err != nil {
-		return nil, internalServerError(errors.Wrap(err, "failed to decode repository JSON"))
+	if req.ExpectedUniqueID != nil && !bytes.Equal(req.ExpectedUniqueID, repoJSON.UniqueID) {
+		return nil, repoErrorToAPIError(repo.ErrRepositoryIDMismatch)
 	}
 
 	if req.Password != "" {
@@ -216,6 +214,12 @@ func handleRepoExists(ctx context.Context, rc requestContext) (any, *apiError) {
 	return &serverapi.CheckRepositoryExistsResponse{
 		UniqueID: base64.StdEncoding.EncodeToString(repoJSON.UniqueID),
 	}, nil
+}
+
+func requireExistingStorage(conn blob.ConnectionInfo) {
+	if opts, ok := conn.Config.(interface{ RequireExistingStorage() }); ok {
+		opts.RequireExistingStorage()
+	}
 }
 
 func handleRepoConnect(ctx context.Context, rc requestContext) (any, *apiError) {
@@ -235,6 +239,37 @@ func handleRepoConnect(ctx context.Context, rc requestContext) (any, *apiError) 
 
 	connOpts := rc.srv.getConnectOptions(req.ClientOptions)
 	opts := rc.srv.getOptions()
+
+	if req.ExpectedUniqueID != nil {
+		if len(req.ExpectedUniqueID) == 0 || req.APIServer != nil {
+			return nil, requestError(serverapi.ErrorMalformedRequest, "invalid repository identity")
+		}
+
+		// An import must not register a vault while a background connection
+		// can still fail, or before the opened repository has been verified.
+		requireExistingStorage(req.Storage)
+		connOpts.ExpectedUniqueID = req.ExpectedUniqueID
+		opened, err := connectAndOpen(ctx, req.Storage, req.Password, connOpts, opts)
+		if err != nil {
+			return nil, repoErrorToAPIError(err)
+		}
+
+		direct, ok := opened.(repo.DirectRepository)
+		if !ok || !bytes.Equal(direct.UniqueID(), req.ExpectedUniqueID) {
+			opened.Close(ctx) //nolint:errcheck
+			return nil, repoErrorToAPIError(repo.ErrRepositoryIDMismatch)
+		}
+
+		if err = rc.srv.SetRepository(ctx, opened); err != nil {
+			opened.Close(ctx) //nolint:errcheck
+			return nil, repoErrorToAPIError(err)
+		}
+
+		rc.rep = opened
+		status := repoStatus(rc)
+		status.UniqueID = base64.StdEncoding.EncodeToString(direct.UniqueID())
+		return status, nil
+	}
 
 	asyncTaskID, err := rc.srv.InitRepositoryAsync(ctx, "Connect",
 		func(ctx context.Context) (repo.Repository, error) {
@@ -437,6 +472,8 @@ func handleRepoSync(_ context.Context, rc requestContext) (any, *apiError) {
 
 func repoErrorToAPIError(err error) *apiError {
 	switch {
+	case errors.Is(err, repo.ErrRepositoryIDMismatch):
+		return requestError(serverapi.ErrorRepositoryIDMismatch, "the selected repository has changed")
 	case errors.Is(err, repo.ErrRepositoryNotInitialized):
 		return requestError(serverapi.ErrorNotInitialized, "repository not initialized")
 	case errors.Is(err, repo.ErrInvalidPassword):

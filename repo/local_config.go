@@ -96,6 +96,8 @@ type LocalConfig struct {
 	// Storage is only provided for direct repository access.
 	Storage *blob.ConnectionInfo `json:"storage,omitempty"`
 
+	ExpectedUniqueID []byte `json:"expectedUniqueID,omitempty"`
+
 	Caching *content.CachingOptions `json:"caching,omitempty"`
 
 	ClientOptions

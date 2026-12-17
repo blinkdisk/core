@@ -15,7 +15,7 @@ import (
 	"github.com/kopia/kopia/snapshot/policy"
 )
 
-func handleSourcesList(_ context.Context, rc requestContext) (any, *apiError) {
+func handleSourcesList(ctx context.Context, rc requestContext) (any, *apiError) {
 	_, multiUser := rc.rep.(repo.DirectRepository)
 
 	resp := &serverapi.SourcesResponse{
@@ -35,6 +35,18 @@ func handleSourcesList(_ context.Context, rc requestContext) (any, *apiError) {
 		return resp.Sources[i].Source.String() < resp.Sources[j].Source.String()
 	})
 
+	if rc.queryParam("includeDrafts") == "true" {
+		drafts, err := policy.ListDrafts(ctx, rc.rep)
+		if err != nil {
+			return nil, internalServerError(err)
+		}
+		for target := range drafts {
+			if sourceMatchesURLFilter(target, rc.req.URL.Query()) {
+				resp.Drafts = append(resp.Drafts, target)
+			}
+		}
+	}
+
 	return resp, nil
 }
 
@@ -51,6 +63,10 @@ func handleSourcesCreate(ctx context.Context, rc requestContext) (any, *apiError
 
 	if req.Policy == nil {
 		return nil, requestError(serverapi.ErrorMalformedRequest, "missing policy")
+	}
+
+	if req.CreateSnapshot && rc.srv.backupsPaused() {
+		return nil, backupsPausedError()
 	}
 
 	req.Path = ospath.ResolveUserFriendlyPath(req.Path, true)
@@ -72,21 +88,61 @@ func handleSourcesCreate(ctx context.Context, rc requestContext) (any, *apiError
 
 	resp := &serverapi.CreateSnapshotSourceResponse{}
 
+	if err := rc.rep.Refresh(ctx); err != nil {
+		return nil, internalServerError(err)
+	}
+
+	errPaused := errors.New("source policy paused")
 	if err = repo.WriteSession(ctx, rc.rep, repo.WriteSessionOptions{
 		Purpose: "handleSourcesCreate",
 	}, func(ctx context.Context, w repo.RepositoryWriter) error {
+		if err := rejectPendingDraft(ctx, w, sourceInfo); err != nil {
+			return err
+		}
+
+		if req.CreateSnapshot {
+			effective, _, _, err := policy.GetEffectivePolicy(ctx, w, sourceInfo)
+			if err != nil {
+				return errors.Wrap(err, "unable to check backup policy")
+			}
+
+			if effective.Paused || req.Policy.Paused {
+				return errPaused
+			}
+		} else {
+			// Re-adding a source must preserve its own hold without
+			// copying an inherited hold into its policy.
+			defined, err := policy.GetDefinedPolicy(ctx, w, sourceInfo)
+			if err != nil && !errors.Is(err, policy.ErrPolicyNotFound) {
+				return errors.Wrap(err, "unable to load backup policy")
+			}
+
+			if defined != nil {
+				req.Policy.Paused = defined.Paused
+			}
+		}
+
 		return policy.SetPolicy(ctx, w, sourceInfo, req.Policy)
 	}); err != nil {
+		if errors.Is(err, errDraftConflict) {
+			return nil, draftConflictError()
+		}
+
+		if errors.Is(err, errPaused) {
+			return nil, backupsPausedError()
+		}
+
 		return nil, internalServerError(errors.Wrap(err, "unable to set initial policy"))
 	}
 
 	manager := rc.srv.getOrCreateSourceManager(ctx, sourceInfo)
 
 	if req.CreateSnapshot {
-		resp.SnapshotStarted = true
-
 		userLog(ctx).Debugf("scheduling snapshot of %v immediately...", sourceInfo)
-		manager.scheduleSnapshotNow()
+		resp.SnapshotStarted = manager.requestSnapshot(ctx)
+		if !resp.SnapshotStarted {
+			return nil, backupsPausedError()
+		}
 	}
 
 	return resp, nil

@@ -4,13 +4,51 @@ import (
 	"encoding/json"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kopia/kopia/internal/faketime"
 	"github.com/kopia/kopia/internal/repotesting"
+	"github.com/kopia/kopia/repo"
 	"github.com/kopia/kopia/snapshot"
 )
+
+func TestConcurrentSettingsAndPause(t *testing.T) {
+	ft := faketime.NewTimeAdvance(time.Now())
+	ctx, env := repotesting.NewEnvironment(t, repotesting.FormatNotImportant, repotesting.Options{
+		OpenOptions: func(o *repo.Options) { o.TimeNowFunc = ft.NowFunc() },
+	})
+	w := env.RepositoryWriter
+	src := snapshot.SourceInfo{Host: "laptop", UserName: "test", Path: "/photos"}
+	labels := LabelsForSource(src)
+	_, err := w.PutManifest(ctx, labels, &Policy{Paused: true, Name: "old"})
+	require.NoError(t, err)
+	ft.Advance(time.Minute)
+	_, err = w.PutManifest(ctx, labels, &Policy{Name: "new"})
+	require.NoError(t, err)
+
+	p, err := GetDefinedPolicy(ctx, w, src)
+	require.NoError(t, err)
+	require.Equal(t, "new", p.Name)
+	require.True(t, p.Paused)
+	effective, _, hierarchy, err := GetEffectivePolicy(ctx, w, src)
+	require.NoError(t, err)
+	require.True(t, effective.Paused)
+	require.True(t, hierarchy[0].Paused)
+
+	p.Paused = false
+	ft.Advance(time.Minute)
+	require.NoError(t, SetPolicy(ctx, w, src, p))
+	entries, err := w.FindManifests(ctx, labels)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	effective, _, _, err = GetEffectivePolicy(ctx, w, src)
+	require.NoError(t, err)
+	require.False(t, effective.Paused)
+	require.Equal(t, "new", effective.Name)
+}
 
 func TestPolicyManagerInheritanceTest(t *testing.T) {
 	ctx, env := repotesting.NewEnvironment(t, repotesting.FormatNotImportant)

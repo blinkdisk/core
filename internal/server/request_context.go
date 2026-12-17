@@ -24,8 +24,12 @@ type serverInterface interface {
 	getAuthenticator() auth.Authenticator
 	getOptions() *Options
 	snapshotAllSourceManagers() map[snapshot.SourceInfo]*sourceManager
+	backupsPaused() bool
+	setBackupPause(ctx context.Context, change backupPauseChange) backupPauseChange
 	taskManager() *uitask.Manager
 	Refresh()
+	refreshRepository() error
+	refreshScheduler(reason string)
 	getMountController(ctx context.Context, rep repo.Repository, oid object.ID, createIfNotFound bool) (mount.Controller, error)
 	deleteMount(oid object.ID)
 	listMounts() map[object.ID]mount.Controller

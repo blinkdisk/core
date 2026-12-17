@@ -60,6 +60,29 @@ type KopiaRepositoryJSON struct {
 	EncryptedFormatBytes []byte `json:"encryptedBlockFormat,omitempty"`
 }
 
+// ReadRepositoryJSON loads the format blob. A probe must not migrate a legacy
+// repository, even when the caller can write to storage.
+func ReadRepositoryJSON(ctx context.Context, st blob.Storage, probeOnly bool) (*KopiaRepositoryJSON, error) {
+	var data gather.WriteBuffer
+	defer data.Close()
+
+	err := st.GetBlob(ctx, KopiaRepositoryBlobID, 0, -1, &data)
+	if errors.Is(err, blob.ErrBlobNotFound) {
+		id := blob.ID(legacyRepositoryBlobID)
+		if !probeOnly {
+			MigrateLegacyBlobIDs(ctx, st)
+			id = KopiaRepositoryBlobID
+		}
+
+		err = st.GetBlob(ctx, id, 0, -1, &data)
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to read format blob")
+	}
+
+	return ParseKopiaRepositoryJSON(data.ToByteSlice())
+}
+
 // ParseKopiaRepositoryJSON parses the provided byte slice into KopiaRepositoryJSON.
 func ParseKopiaRepositoryJSON(b []byte) (*KopiaRepositoryJSON, error) {
 	f := &KopiaRepositoryJSON{}
