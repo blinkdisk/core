@@ -46,6 +46,52 @@ type Schedule struct {
 	NextQuickMaintenanceTime time.Time `json:"nextQuickMaintenance"`
 
 	Runs map[TaskType][]RunInfo `json:"runs"`
+
+	// Optional metadata written atomically with the next run. Other Kopia
+	// clients can ignore or discard it without changing their schedule.
+	FullAttempt  *CycleAttempt `json:"blinkDiskFull,omitempty"`
+	QuickAttempt *CycleAttempt `json:"blinkDiskQuick,omitempty"`
+}
+
+// CycleAttempt pairs the first missed deadline with the retry that replaced
+// it. An explicit pause changes Next and invalidates the association.
+type CycleAttempt struct {
+	Due  time.Time `json:"due"`
+	Next time.Time `json:"next"`
+}
+
+type attemptKey struct{}
+
+type missedCycles struct {
+	full, quick time.Time
+}
+
+// TrackAttempts opts the desktop into detecting interrupted maintenance.
+// The start must survive even a crash immediately after SetSchedule.
+func TrackAttempts(ctx context.Context, full, quick time.Time) context.Context {
+	return context.WithValue(ctx, attemptKey{}, missedCycles{full, quick})
+}
+
+func trackCycle(ctx context.Context, mode Mode, due, next, now time.Time) *CycleAttempt {
+	missed, ok := ctx.Value(attemptKey{}).(missedCycles)
+	if !ok {
+		return nil
+	}
+	first := missed.full
+	if mode == ModeQuick {
+		first = missed.quick
+	}
+	if first.IsZero() {
+		if due.After(now) {
+			// A manual run ahead of schedule hasn't missed a deadline.
+			return nil
+		}
+		first = due
+	}
+	if first.IsZero() {
+		first = now
+	}
+	return &CycleAttempt{Due: first, Next: next}
 }
 
 // ReportRun adds the provided run information to the history and discards oldest entries.

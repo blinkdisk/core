@@ -44,6 +44,10 @@ func oidOf(e fs.Entry) object.ID {
 
 // ReportError reports the error.
 func (w *TreeWalker) ReportError(ctx context.Context, entryPath string, err error) {
+	if report := w.options.ErrorCallback; report != nil {
+		report(err)
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -180,6 +184,9 @@ func (w *TreeWalker) Close(ctx context.Context) {
 // TreeWalkerOptions provides optional fields for TreeWalker.
 type TreeWalkerOptions struct {
 	EntryCallback EntryCallback
+	// ErrorCallback receives individual errors, including those from
+	// directory iteration. It may run concurrently on multiple workers.
+	ErrorCallback func(error)
 
 	Parallelism int
 	MaxErrors   int

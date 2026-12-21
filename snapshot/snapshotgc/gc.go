@@ -3,6 +3,7 @@ package snapshotgc
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
@@ -15,6 +16,7 @@ import (
 	"github.com/kopia/kopia/internal/stats"
 	"github.com/kopia/kopia/internal/units"
 	"github.com/kopia/kopia/repo"
+	"github.com/kopia/kopia/repo/blob"
 	"github.com/kopia/kopia/repo/content"
 	"github.com/kopia/kopia/repo/logging"
 	"github.com/kopia/kopia/repo/maintenance"
@@ -28,6 +30,18 @@ import (
 // User-visible log output.
 var userLog = logging.Module("snapshotgc")
 
+// VerifyReferences checks snapshot references without running garbage collection,
+// advancing the schedule or rewriting indexes.
+func VerifyReferences(ctx context.Context, dr repo.DirectRepository) error {
+	return findInUseContentIDs(ctx, dr.LogManager().NewLogger("maintenance-check"), dr, nil)
+}
+
+// IsMissingReference distinguishes a missing object, content or pack from
+// transient read errors and errors writing to the restore destination.
+func IsMissingReference(err error) bool {
+	return errors.Is(err, content.ErrContentNotFound) || errors.Is(err, object.ErrObjectNotFound) || errors.Is(err, blob.ErrBlobNotFound)
+}
+
 func findInUseContentIDs(ctx context.Context, log *contentlog.Logger, rep repo.Repository, used *bigmap.Set) error {
 	ids, err := snapshot.ListSnapshotManifests(ctx, rep, nil, nil)
 	if err != nil {
@@ -39,13 +53,24 @@ func findInUseContentIDs(ctx context.Context, log *contentlog.Logger, rep repo.R
 		return errors.Wrap(err, "unable to load manifest IDs")
 	}
 
+	// TreeWalker may combine concurrent failures into a count. Keep the
+	// missing-reference signal so a later optimization cannot obscure it.
+	var missing atomic.Bool
 	w, twerr := snapshotfs.NewTreeWalker(ctx, snapshotfs.TreeWalkerOptions{
+		ErrorCallback: func(err error) {
+			if IsMissingReference(err) {
+				missing.Store(true)
+			}
+		},
 		EntryCallback: func(ctx context.Context, _ fs.Entry, oid object.ID, _ string) error {
 			contentIDs, verr := rep.VerifyObject(ctx, oid)
 			if verr != nil {
 				return errors.Wrapf(verr, "error verifying %v", oid)
 			}
 
+			if used == nil {
+				return nil
+			}
 			var cidbuf [128]byte
 
 			for _, cid := range contentIDs {
@@ -70,6 +95,9 @@ func findInUseContentIDs(ctx context.Context, log *contentlog.Logger, rep repo.R
 		}
 
 		if err := w.Process(ctx, root, ""); err != nil {
+			if missing.Load() && !IsMissingReference(err) {
+				return errors.Wrapf(content.ErrContentNotFound, "error processing snapshot root: %v", err)
+			}
 			return errors.Wrap(err, "error processing snapshot root")
 		}
 	}
