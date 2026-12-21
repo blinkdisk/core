@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"maps"
+	"runtime"
 
 	"github.com/pkg/errors"
 
@@ -27,7 +28,7 @@ func (s *Server) getMountController(ctx context.Context, rep repo.Repository, oi
 
 	userLog(ctx).Debugf("mount controller for %v not found, starting", oid)
 
-	c, err := mount.Directory(ctx, snapshotfs.DirectoryEntry(rep, oid, nil), "*", mount.Options{})
+	c, err := mount.Directory(ctx, snapshotfs.DirectoryEntry(rep, oid, nil), "*", mount.Options{PreferWebDAV: runtime.GOOS == "darwin"})
 	if err != nil {
 		return nil, errors.Wrap(err, "unable to mount")
 	}
