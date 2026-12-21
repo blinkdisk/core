@@ -1,26 +1,51 @@
 package compression
 
 import (
-	"errors"
+	"bufio"
 	"io"
+
+	"github.com/pierrec/lz4/v4"
+	"github.com/pkg/errors"
+
+	"github.com/kopia/kopia/internal/iocopy"
 )
 
 func init() {
-	registerUnsupportedCompressor("lz4", lz4Compressor{})
+	// BlinkDisk has existing snapshots and active policies that use this format.
+	RegisterDeprecatedCompressor("lz4", lz4Compressor{})
 }
-
-var errLZ4NotSupported = errors.New("LZ4 compressor is not supported in recent versions of kopia, version v0.22.3 or older is needed to read legacy repositories that use the LZ4 compressor")
 
 type lz4Compressor struct{}
 
-func (c lz4Compressor) HeaderID() HeaderID {
-	return headerLZ4Removed
+func (lz4Compressor) HeaderID() HeaderID {
+	return headerLZ4Default
 }
 
-func (c lz4Compressor) Compress(_ io.Writer, _ io.Reader) error {
-	return errLZ4NotSupported
+func (c lz4Compressor) Compress(output io.Writer, input io.Reader) error {
+	if _, err := output.Write(compressionHeader(c.HeaderID())); err != nil {
+		return errors.Wrap(err, "unable to write header")
+	}
+
+	w := lz4.NewWriter(output)
+	if err := iocopy.JustCopy(w, input); err != nil {
+		return errors.Wrap(err, "compression error")
+	}
+
+	return errors.Wrap(w.Close(), "compression close error")
 }
 
-func (c lz4Compressor) Decompress(_ io.Writer, _ io.Reader, _ bool) error {
-	return errLZ4NotSupported
+func (c lz4Compressor) Decompress(output io.Writer, input io.Reader, withHeader bool) error {
+	if withHeader {
+		if err := verifyCompressionHeader(input, compressionHeader(c.HeaderID())); err != nil {
+			return err
+		}
+	}
+
+	// The decoder accepts an empty stream. Even an empty backup has an LZ4 frame.
+	r := bufio.NewReader(input)
+	if _, err := r.Peek(1); err != nil {
+		return errors.Wrap(err, "missing LZ4 frame")
+	}
+
+	return errors.Wrap(iocopy.JustCopy(output, lz4.NewReader(r)), "decompression error")
 }

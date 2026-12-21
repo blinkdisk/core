@@ -32,7 +32,6 @@ var (
 	ByName         = map[Name]Compressor{}
 	HeaderIDToName = map[HeaderID]Name{}
 	IsDeprecated   = map[Name]bool{}
-	isUnsupported  = map[HeaderID]bool{}
 )
 
 // RegisterCompressor registers the provided compressor implementation.
@@ -55,13 +54,6 @@ func RegisterDeprecatedCompressor(name Name, c Compressor) {
 	RegisterCompressor(name, c)
 
 	IsDeprecated[name] = true
-}
-
-func registerUnsupportedCompressor(name Name, c Compressor) {
-	RegisterCompressor(name, c)
-
-	IsDeprecated[name] = true
-	isUnsupported[c.HeaderID()] = true
 }
 
 func compressionHeader(id HeaderID) []byte {
@@ -91,13 +83,7 @@ func DecompressByHeader(output io.Writer, input io.Reader) error {
 
 // IsSupported returns whether a named compression scheme is supported.
 func IsSupported(name Name) bool {
-	c := ByName[name]
-
-	if c == nil {
-		return false
-	}
-
-	return !isUnsupported[c.HeaderID()]
+	return ByName[name] != nil
 }
 
 func mustSucceed(err error) {
