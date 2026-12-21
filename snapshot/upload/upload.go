@@ -1265,7 +1265,7 @@ func (u *Uploader) maybeOpenDirectoryFromManifest(ctx context.Context, man *snap
 	return dir
 }
 
-// Upload uploads contents of the specified filesystem entry (file or directory) to the repository and returns snapshot.Manifest with statistics.
+// Upload uploads a file, directory or symbolic link and returns its snapshot manifest with statistics.
 // Old snapshot manifest, when provided can be used to speed up uploads by utilizing hash cache.
 func (u *Uploader) Upload(
 	ctx context.Context,
@@ -1320,6 +1320,13 @@ func (u *Uploader) Upload(
 	switch entry := source.(type) {
 	case fs.Directory:
 		s.RootEntry, err = u.uploadDir(ctx, previousManifests, entry, policyTree, &prototypeMan)
+
+	case fs.Symlink:
+		u.Progress.EstimatedDataSize(1, entry.Size())
+		s.RootEntry, err = u.uploadSymlinkInternal(ctx, entry.Name(), entry, policyTree.EffectivePolicy().MetadataCompressionPolicy.MetadataCompressor())
+		if err == nil {
+			s.RootEntry.DirSummary = &fs.DirectorySummary{TotalSymlinkCount: 1, MaxModTime: s.RootEntry.ModTime}
+		}
 
 	case fs.File:
 		u.Progress.EstimatedDataSize(1, entry.Size())

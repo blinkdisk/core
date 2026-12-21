@@ -177,6 +177,7 @@ type Snapshot struct {
 	IncompleteReason string               `json:"incomplete,omitempty"`
 	Summary          *fs.DirectorySummary `json:"summary"`
 	RootEntry        string               `json:"rootID"`
+	RootEntryType    snapshot.EntryType   `json:"rootEntryType,omitempty"`
 	RetentionReasons []string             `json:"retention"`
 	Pins             []string             `json:"pins"`
 }
@@ -202,6 +203,12 @@ type EditSnapshotsRequest struct {
 	NewDescription *string       `json:"description"`
 	AddPins        []string      `json:"addPins"`
 	RemovePins     []string      `json:"removePins"`
+}
+
+// MoveSnapshotsRequest contains request to move snapshots from one source to another.
+type MoveSnapshotsRequest struct {
+	Source      string `json:"source"`
+	Destination string `json:"destination"`
 }
 
 // MountSnapshotRequest contains request to mount a snapshot.
