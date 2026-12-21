@@ -13,6 +13,10 @@ func translateError(err error) error {
 		return nil
 	}
 
+	if err.Error() == "STORAGE_FULL" {
+		return blob.ErrStorageFull
+	}
+
 	if isConnectionError(err) {
 		return errors.Wrap(err, "connection error")
 	}

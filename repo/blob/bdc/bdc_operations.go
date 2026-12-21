@@ -167,6 +167,17 @@ func (s *bdcStorage) DeleteBlob(ctx context.Context, id blob.ID) error {
 	return nil
 }
 
+// ErrUnverifiedListing prevents compaction on servers which may omit pages.
+var ErrUnverifiedListing = errors.Wrap(blob.ErrIncompleteListing, "CloudBlink cannot confirm a complete blob listing")
+
+type requirePagingKey struct{}
+
+// RequireCompleteListing requires a pagination-capable server on every page,
+// including after a reconnect while a maintenance task is in progress.
+func RequireCompleteListing(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requirePagingKey{}, true)
+}
+
 func (s *bdcStorage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(blob.Metadata) error) error {
 	marker := ""
 
@@ -181,6 +192,13 @@ func (s *bdcStorage) ListBlobs(ctx context.Context, prefix blob.ID, callback fun
 		resp, err := s.sendRequest(ctx, req)
 		if err != nil {
 			return translateError(err)
+		}
+
+		if resp.ListingVersion < 2 && (ctx.Value(requirePagingKey{}) == true || len(resp.Blobs) >= 1000 && resp.NextMarker == "") {
+			return ErrUnverifiedListing
+		}
+		if resp.NextMarker != "" && resp.NextMarker <= marker {
+			return ErrUnverifiedListing
 		}
 
 		for _, blobInfo := range resp.Blobs {

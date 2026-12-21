@@ -108,8 +108,20 @@ func updateSchedule(ctx context.Context, runParams RunParameters) error {
 	switch runParams.Mode {
 	case ModeFull:
 		// on full cycle, also update the quick cycle
-		s.NextFullMaintenanceTime = rep.Time().Add(p.FullCycle.Interval)
-		s.NextQuickMaintenanceTime = rep.Time().Add(p.QuickCycle.Interval)
+		// Keep a longer explicit pause, including when a manual full cycle runs.
+		if next := runParams.ScheduledAt.Add(p.FullCycle.Interval); s.NextFullMaintenanceTime.Before(next) {
+			s.FullAttempt = trackCycle(ctx, ModeFull, s.NextFullMaintenanceTime, next, runParams.ScheduledAt)
+			s.NextFullMaintenanceTime = next
+		}
+		if next := runParams.ScheduledAt.Add(p.QuickCycle.Interval); s.NextQuickMaintenanceTime.Before(next) {
+			s.QuickAttempt = nil
+			if !p.FullCycle.Enabled && p.QuickCycle.Enabled {
+				// A manual full run is also the only scheduled cycle's
+				// retry. Keep its original deadline across interruptions.
+				s.QuickAttempt = trackCycle(ctx, ModeQuick, s.NextQuickMaintenanceTime, next, runParams.ScheduledAt)
+			}
+			s.NextQuickMaintenanceTime = next
+		}
 		userLog(ctx).Debugf("scheduling next full cycle at %v", s.NextFullMaintenanceTime)
 		userLog(ctx).Debugf("scheduling next quick cycle at %v", s.NextQuickMaintenanceTime)
 
@@ -117,7 +129,9 @@ func updateSchedule(ctx context.Context, runParams RunParameters) error {
 
 	case ModeQuick:
 		userLog(ctx).Debugf("scheduling next quick cycle at %v", s.NextQuickMaintenanceTime)
-		s.NextQuickMaintenanceTime = rep.Time().Add(p.QuickCycle.Interval)
+		next := runParams.ScheduledAt.Add(p.QuickCycle.Interval)
+		s.QuickAttempt = trackCycle(ctx, ModeQuick, s.NextQuickMaintenanceTime, next, runParams.ScheduledAt)
+		s.NextQuickMaintenanceTime = next
 
 		return SetSchedule(ctx, rep, s)
 
@@ -135,6 +149,9 @@ type RunParameters struct {
 	Mode Mode
 
 	Params *Params
+
+	// Local reference time used to calculate the next scheduled cycles.
+	ScheduledAt time.Time
 
 	// timestamp of the last update of maintenance schedule blob
 	MaintenanceStartTime time.Time
@@ -197,7 +214,7 @@ func RunExclusive(ctx context.Context, rep repo.DirectRepositoryWriter, mode Mod
 
 	defer l.Unlock() //nolint:errcheck
 
-	runParams := RunParameters{rep, mode, p, time.Time{}}
+	runParams := RunParameters{rep: rep, Mode: mode, Params: p, ScheduledAt: rep.Time()}
 
 	// update schedule so that we don't run the maintenance again immediately if
 	// this process crashes.
@@ -212,7 +229,7 @@ func RunExclusive(ctx context.Context, rep repo.DirectRepositoryWriter, mode Mod
 
 	runParams.MaintenanceStartTime = bm.Timestamp
 
-	if err = checkClockSkewBounds(runParams); err != nil {
+	if err = CheckClockSkew(rep.Time(), runParams.MaintenanceStartTime); err != nil {
 		return errors.Wrap(err, "error checking for clock skew")
 	}
 
@@ -226,10 +243,9 @@ func RunExclusive(ctx context.Context, rep repo.DirectRepositoryWriter, mode Mod
 	return cb(ctx, runParams)
 }
 
-func checkClockSkewBounds(rp RunParameters) error {
-	localTime := rp.rep.Time()
-	repoTime := rp.MaintenanceStartTime
-
+// CheckClockSkew checks whether it is safe to run maintenance against a
+// repository given the timestamp on a just-written storage blob.
+func CheckClockSkew(localTime, repoTime time.Time) error {
 	clockSkew := repoTime.Sub(localTime)
 	if clockSkew < 0 {
 		clockSkew = -clockSkew

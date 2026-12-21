@@ -13,6 +13,29 @@ type (
 	onPutBlobCallback func(ctx context.Context, id blob.ID, opts *blob.PutOptions) error // allows mutating the put-options
 )
 
+type writeGuardKey struct{}
+
+// WithWriteGuard lets one operation revoke its writes without affecting other
+// users of the same storage, such as a backup running alongside maintenance.
+func WithWriteGuard(ctx context.Context, check func() error) context.Context {
+	return context.WithValue(ctx, writeGuardKey{}, check)
+}
+
+func checkWrite(ctx context.Context) error {
+	if check, ok := ctx.Value(writeGuardKey{}).(func() error); ok {
+		return check()
+	}
+	return nil
+}
+
+// NewWriteGuardWrapper enforces the per-operation guard at the storage
+// boundary, including on clients that skip the repository upgrade monitor.
+func NewWriteGuardWrapper(st blob.Storage) blob.Storage {
+	return NewWrapper(st, nil, nil, checkWrite, func(ctx context.Context, _ blob.ID, _ *blob.PutOptions) error {
+		return checkWrite(ctx)
+	})
+}
+
 type beforeOp struct {
 	blob.Storage
 	onGetMetadata, onDeleteBlob callback

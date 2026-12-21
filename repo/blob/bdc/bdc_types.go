@@ -27,14 +27,15 @@ type SpaceStats struct {
 
 // Response represents a WebSocket response message
 type Response struct {
-	ResponseID string      `json:"responseId"`
-	URL        string      `json:"url,omitempty"`
-	NextMarker string      `json:"nextMarker,omitempty"`
-	Blobs      []BlobInfo  `json:"blobs,omitempty"`
-	Size       int64       `json:"size,omitempty"`
-	Modified   string      `json:"modified,omitempty"`
-	Error      string      `json:"error,omitempty"`
-	Space      *SpaceStats `json:"space,omitempty"`
+	ResponseID     string      `json:"responseId"`
+	URL            string      `json:"url,omitempty"`
+	ListingVersion int         `json:"listingVersion,omitempty"`
+	NextMarker     string      `json:"nextMarker,omitempty"`
+	Blobs          []BlobInfo  `json:"blobs,omitempty"`
+	Size           int64       `json:"size,omitempty"`
+	Modified       string      `json:"modified,omitempty"`
+	Error          string      `json:"error,omitempty"`
+	Space          *SpaceStats `json:"space,omitempty"`
 }
 
 // BlobInfo represents blob information in list responses

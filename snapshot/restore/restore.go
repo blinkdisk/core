@@ -107,6 +107,7 @@ type Options struct {
 	MinSizeForPlaceholder  int32 `json:"minSizeForPlaceholder"`
 
 	ProgressCallback ProgressCallback `json:"-"`
+	ErrorCallback    func(error)      `json:"-"` // may run concurrently, including for ignored file errors
 	Cancel           chan struct{}    `json:"-"` // channel that can be externally closed to signal cancellation
 }
 
@@ -123,6 +124,7 @@ func Entry(ctx context.Context, rep repo.Repository, output Output, rootEntry fs
 		ignoreErrors:     options.IgnoreErrors,
 		cancel:           options.Cancel,
 		progressCallback: options.ProgressCallback,
+		errorCallback:    options.ErrorCallback,
 	}
 
 	c.q.ProgressCallback = func(ctx context.Context, enqueued, active, completed int64) {
@@ -167,6 +169,7 @@ type copier struct {
 	cancel        chan struct{}
 
 	progressCallback ProgressCallback
+	errorCallback    func(error)
 }
 
 func (c *copier) reportProgress(ctx context.Context) {
@@ -212,6 +215,9 @@ func (c *copier) copyEntry(ctx context.Context, e fs.Entry, targetPath string, c
 		return nil
 	}
 
+	if c.errorCallback != nil {
+		c.errorCallback(err)
+	}
 	if c.ignoreErrors {
 		c.stats.IgnoredErrorCount.Add(1)
 		log(ctx).Errorf("ignored error %v on %v", err, targetPath)

@@ -58,7 +58,7 @@ func isRetriable(err error) bool {
 	case errors.Is(err, blob.ErrSetTimeUnsupported):
 		return false
 
-	case errors.Is(err, blob.ErrInvalidCredentials):
+	case errors.Is(err, blob.ErrInvalidCredentials), errors.Is(err, blob.ErrStorageFull):
 		return false
 
 	case errors.Is(err, blob.ErrUnsupportedPutBlobOption):
