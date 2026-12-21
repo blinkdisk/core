@@ -1,14 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"sort"
 	"time"
 
 	"github.com/pkg/errors"
 
-	"github.com/kopia/kopia/internal/gather"
 	"github.com/kopia/kopia/internal/passwordpersist"
 	"github.com/kopia/kopia/internal/serverapi"
 	"github.com/kopia/kopia/repo"
@@ -21,17 +22,22 @@ import (
 	"github.com/kopia/kopia/repo/hashing"
 	"github.com/kopia/kopia/repo/maintenance"
 	"github.com/kopia/kopia/repo/splitter"
+	"github.com/kopia/kopia/snapshot"
 	"github.com/kopia/kopia/snapshot/policy"
 )
 
 const syncConnectWaitTime = 5 * time.Second
 
 func handleRepoStatus(_ context.Context, rc requestContext) (any, *apiError) {
+	return repoStatus(rc), nil
+}
+
+func repoStatus(rc requestContext) *serverapi.StatusResponse {
 	if rc.rep == nil {
 		return &serverapi.StatusResponse{
 			Connected:      false,
 			InitRepoTaskID: rc.srv.getInitRepositoryTaskID(),
-		}, nil
+		}
 	}
 
 	dr, ok := rc.rep.(repo.DirectRepository)
@@ -54,7 +60,7 @@ func handleRepoStatus(_ context.Context, rc requestContext) (any, *apiError) {
 			Storage:                    dr.BlobReader().ConnectionInfo().Type,
 			ClientOptions:              dr.ClientOptions(),
 			SupportsContentCompression: dr.ContentReader().SupportsContentCompression(),
-		}, nil
+		}
 	}
 
 	type remoteRepository interface {
@@ -72,7 +78,7 @@ func handleRepoStatus(_ context.Context, rc requestContext) (any, *apiError) {
 		result.SupportsContentCompression = rr.SupportsContentCompression()
 	}
 
-	return result, nil
+	return result
 }
 
 func maybeDecodeToken(req *serverapi.ConnectRepositoryRequest) *apiError {
@@ -129,8 +135,22 @@ func handleRepoCreate(ctx context.Context, rc requestContext) (any, *apiError) {
 	if err := repo.WriteSession(ctx, newRepo, repo.WriteSessionOptions{
 		Purpose: "handleRepoCreate",
 	}, func(ctx context.Context, w repo.RepositoryWriter) error {
-		if err := policy.SetPolicy(ctx, w, policy.GlobalPolicySourceInfo, policy.DefaultPolicy); err != nil {
+
+		if req.UserPolicy == nil {
+			req.GlobalPolicy = policy.DefaultPolicy
+		}
+
+		if err := policy.SetPolicy(ctx, w, policy.GlobalPolicySourceInfo, req.GlobalPolicy); err != nil {
 			return errors.Wrap(err, "set global policy")
+		}
+
+		if req.UserPolicy != nil {
+			if err := policy.SetPolicy(ctx, w, snapshot.SourceInfo{
+				Host:     w.ClientOptions().Hostname,
+				UserName: w.ClientOptions().Username,
+			}, req.UserPolicy); err != nil {
+				return errors.Wrap(err, "set user policy")
+			}
 		}
 
 		p := maintenance.DefaultParams()
@@ -155,25 +175,51 @@ func handleRepoExists(ctx context.Context, rc requestContext) (any, *apiError) {
 		return nil, unableToDecodeRequest(err)
 	}
 
+	probeOnly := req.ProbeOnly || req.ExpectedUniqueID != nil
+	if probeOnly {
+		requireExistingStorage(req.Storage)
+	}
+
 	st, err := blob.NewStorage(ctx, req.Storage, false)
+	if probeOnly && errors.Is(err, blob.ErrBlobNotFound) {
+		return nil, requestError(serverapi.ErrorNotInitialized, "repository not initialized")
+	}
 	if err != nil {
 		return nil, internalServerError(err)
 	}
 
 	defer st.Close(ctx) //nolint:errcheck
 
-	var tmp gather.WriteBuffer
-	defer tmp.Close()
-
-	if err := st.GetBlob(ctx, format.KopiaRepositoryBlobID, 0, -1, &tmp); err != nil {
-		if errors.Is(err, blob.ErrBlobNotFound) {
-			return nil, requestError(serverapi.ErrorNotInitialized, "repository not initialized")
-		}
-
+	repoJSON, err := format.ReadRepositoryJSON(ctx, st, probeOnly)
+	if errors.Is(err, blob.ErrBlobNotFound) {
+		return nil, requestError(serverapi.ErrorNotInitialized, "repository not initialized")
+	}
+	if err != nil {
 		return nil, internalServerError(err)
 	}
 
-	return serverapi.Empty{}, nil
+	if req.ExpectedUniqueID != nil && !bytes.Equal(req.ExpectedUniqueID, repoJSON.UniqueID) {
+		return nil, repoErrorToAPIError(repo.ErrRepositoryIDMismatch)
+	}
+
+	if req.Password != "" {
+		if err := repoJSON.ValidatePassword(req.Password); err != nil {
+			if errors.Is(err, format.ErrInvalidPassword) {
+				return nil, requestError(serverapi.ErrorInvalidPassword, "invalid password")
+			}
+			return nil, internalServerError(errors.Wrap(err, "unable to validate password"))
+		}
+	}
+
+	return &serverapi.CheckRepositoryExistsResponse{
+		UniqueID: base64.StdEncoding.EncodeToString(repoJSON.UniqueID),
+	}, nil
+}
+
+func requireExistingStorage(conn blob.ConnectionInfo) {
+	if opts, ok := conn.Config.(interface{ RequireExistingStorage() }); ok {
+		opts.RequireExistingStorage()
+	}
 }
 
 func handleRepoConnect(ctx context.Context, rc requestContext) (any, *apiError) {
@@ -193,6 +239,37 @@ func handleRepoConnect(ctx context.Context, rc requestContext) (any, *apiError) 
 
 	connOpts := rc.srv.getConnectOptions(req.ClientOptions)
 	opts := rc.srv.getOptions()
+
+	if req.ExpectedUniqueID != nil {
+		if len(req.ExpectedUniqueID) == 0 || req.APIServer != nil {
+			return nil, requestError(serverapi.ErrorMalformedRequest, "invalid repository identity")
+		}
+
+		// An import must not register a vault while a background connection
+		// can still fail, or before the opened repository has been verified.
+		requireExistingStorage(req.Storage)
+		connOpts.ExpectedUniqueID = req.ExpectedUniqueID
+		opened, err := connectAndOpen(ctx, req.Storage, req.Password, connOpts, opts)
+		if err != nil {
+			return nil, repoErrorToAPIError(err)
+		}
+
+		direct, ok := opened.(repo.DirectRepository)
+		if !ok || !bytes.Equal(direct.UniqueID(), req.ExpectedUniqueID) {
+			opened.Close(ctx) //nolint:errcheck
+			return nil, repoErrorToAPIError(repo.ErrRepositoryIDMismatch)
+		}
+
+		if err = rc.srv.SetRepository(ctx, opened); err != nil {
+			opened.Close(ctx) //nolint:errcheck
+			return nil, repoErrorToAPIError(err)
+		}
+
+		rc.rep = opened
+		status := repoStatus(rc)
+		status.UniqueID = base64.StdEncoding.EncodeToString(direct.UniqueID())
+		return status, nil
+	}
 
 	asyncTaskID, err := rc.srv.InitRepositoryAsync(ctx, "Connect",
 		func(ctx context.Context) (repo.Repository, error) {
@@ -395,6 +472,8 @@ func handleRepoSync(_ context.Context, rc requestContext) (any, *apiError) {
 
 func repoErrorToAPIError(err error) *apiError {
 	switch {
+	case errors.Is(err, repo.ErrRepositoryIDMismatch):
+		return requestError(serverapi.ErrorRepositoryIDMismatch, "the selected repository has changed")
 	case errors.Is(err, repo.ErrRepositoryNotInitialized):
 		return requestError(serverapi.ErrorNotInitialized, "repository not initialized")
 	case errors.Is(err, repo.ErrInvalidPassword):

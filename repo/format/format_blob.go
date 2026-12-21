@@ -30,6 +30,9 @@ const (
 // KopiaRepositoryBlobID is the identifier of a BLOB that describes repository format.
 const KopiaRepositoryBlobID = "kopia.repository"
 
+// legacyRepositoryBlobID is the old identifier used before the rename from blinkdisk to kopia.
+const legacyRepositoryBlobID = "blinkdisk.repository"
+
 // ErrInvalidPassword is returned when repository password is invalid.
 var ErrInvalidPassword = errors.New("invalid repository password") // +checklocksignore
 
@@ -57,6 +60,29 @@ type KopiaRepositoryJSON struct {
 	EncryptedFormatBytes []byte `json:"encryptedBlockFormat,omitempty"`
 }
 
+// ReadRepositoryJSON loads the format blob. A probe must not migrate a legacy
+// repository, even when the caller can write to storage.
+func ReadRepositoryJSON(ctx context.Context, st blob.Storage, probeOnly bool) (*KopiaRepositoryJSON, error) {
+	var data gather.WriteBuffer
+	defer data.Close()
+
+	err := st.GetBlob(ctx, KopiaRepositoryBlobID, 0, -1, &data)
+	if errors.Is(err, blob.ErrBlobNotFound) {
+		id := blob.ID(legacyRepositoryBlobID)
+		if !probeOnly {
+			MigrateLegacyBlobIDs(ctx, st)
+			id = KopiaRepositoryBlobID
+		}
+
+		err = st.GetBlob(ctx, id, 0, -1, &data)
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to read format blob")
+	}
+
+	return ParseKopiaRepositoryJSON(data.ToByteSlice())
+}
+
 // ParseKopiaRepositoryJSON parses the provided byte slice into KopiaRepositoryJSON.
 func ParseKopiaRepositoryJSON(b []byte) (*KopiaRepositoryJSON, error) {
 	f := &KopiaRepositoryJSON{}
@@ -76,6 +102,22 @@ func (f *KopiaRepositoryJSON) DeriveFormatEncryptionKeyFromPassword(password str
 	}
 
 	return res, nil
+}
+
+// ValidatePassword attempts to decrypt the repository config with the given password.
+// Returns ErrInvalidPassword if the password is incorrect, or an error if decryption fails for other reasons.
+func (f *KopiaRepositoryJSON) ValidatePassword(password string) error {
+	formatEncryptionKey, err := f.DeriveFormatEncryptionKeyFromPassword(password)
+	if err != nil {
+		return errors.Wrap(err, "unable to derive format encryption key")
+	}
+
+	_, err = f.decryptRepositoryConfig(formatEncryptionKey)
+	if err != nil {
+		return ErrInvalidPassword
+	}
+
+	return nil
 }
 
 // RecoverFormatBlob attempts to recover format blob replica from the specified file.

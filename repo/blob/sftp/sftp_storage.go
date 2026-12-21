@@ -562,17 +562,29 @@ func New(ctx context.Context, opts *Options, isCreate bool) (blob.Storage, error
 		return nil, errors.Wrap(err, "unable to open SFTP storage")
 	}
 
-	if _, err := sftpClientFromConnection(conn).Stat(opts.Path); err != nil {
-		if isNotExist(err) {
-			if err = sftpClientFromConnection(conn).MkdirAll(opts.Path); err != nil {
-				return nil, errors.Wrap(err, "cannot create path")
-			}
-		} else {
-			return nil, errors.Wrapf(err, "path doesn't exist: %s", opts.Path)
-		}
+	if err := prepareStoragePath(sftpClientFromConnection(conn), opts); err != nil {
+		r.Close(ctx) //nolint:errcheck
+		return nil, err
 	}
 
 	return retrying.NewWrapper(r), nil
+}
+
+func prepareStoragePath(client interface {
+	Stat(string) (os.FileInfo, error)
+	MkdirAll(string) error
+}, opts *Options) error {
+	_, err := client.Stat(opts.Path)
+	if err == nil {
+		return nil
+	}
+	if !isNotExist(err) {
+		return errors.Wrap(err, "cannot access storage path")
+	}
+	if opts.RequireExisting {
+		return blob.ErrBlobNotFound
+	}
+	return errors.Wrap(client.MkdirAll(opts.Path), "cannot create path")
 }
 
 func sftpClientFromConnection(conn connection.Connection) *sftp.Client {

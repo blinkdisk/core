@@ -221,6 +221,9 @@ func (s *Storage) getParameters(ctx context.Context) (*Parameters, error) {
 
 		// blob.ErrBlobNotFound is ok, initialize parameters from defaults.
 		s.parameters = DefaultParameters(s.DirectoryShards)
+		if s.RequireExisting {
+			return s.parameters, nil
+		}
 
 		tmp.Reset()
 

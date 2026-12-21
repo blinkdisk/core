@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -227,7 +228,7 @@ func openDirect(ctx context.Context, configFile string, lc *LocalConfig, passwor
 
 	cliOpts := lc.ApplyDefaults(ctx, "Repository in "+st.DisplayName())
 
-	r, err := openWithConfig(ctx, st, cliOpts, password, options, lc.Caching, configFile)
+	r, err := openWithConfig(ctx, st, cliOpts, password, options, lc.Caching, configFile, lc.ExpectedUniqueID)
 	if err != nil {
 		st.Close(ctx) //nolint:errcheck
 		return nil, err
@@ -239,7 +240,7 @@ func openDirect(ctx context.Context, configFile string, lc *LocalConfig, passwor
 // openWithConfig opens the repository with a given configuration, avoiding the need for a config file.
 //
 //nolint:funlen,gocyclo
-func openWithConfig(ctx context.Context, st blob.Storage, cliOpts ClientOptions, password string, options *Options, cacheOpts *content.CachingOptions, configFile string) (DirectRepository, error) {
+func openWithConfig(ctx context.Context, st blob.Storage, cliOpts ClientOptions, password string, options *Options, cacheOpts *content.CachingOptions, configFile string, expectedUniqueID []byte) (DirectRepository, error) {
 	cacheOpts = cacheOpts.CloneOrDefault()
 	cmOpts := &content.ManagerOptions{
 		TimeNow:                defaultTime(options.TimeNowFunc),
@@ -249,9 +250,17 @@ func openWithConfig(ctx context.Context, st blob.Storage, cliOpts ClientOptions,
 	mr := metrics.NewRegistry()
 	st = storagemetrics.NewWrapper(st, mr)
 
-	fmgr, ferr := format.NewManager(ctx, st, cacheOpts.CacheDirectory, cliOpts.FormatBlobCacheDuration, password, cmOpts.TimeNow)
+	cacheDuration := cliOpts.FormatBlobCacheDuration
+	if len(expectedUniqueID) > 0 {
+		// A cached format blob can outlive a disk swap at the same path.
+		cacheDuration = -1
+	}
+	fmgr, ferr := format.NewManager(ctx, st, cacheOpts.CacheDirectory, cacheDuration, password, cmOpts.TimeNow)
 	if ferr != nil {
 		return nil, errors.Wrap(ferr, "unable to create format manager")
+	}
+	if len(expectedUniqueID) > 0 && !bytes.Equal(expectedUniqueID, fmgr.UniqueID()) {
+		return nil, ErrRepositoryIDMismatch
 	}
 
 	// check features before and perform configuration before performing IO
