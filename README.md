@@ -1,3 +1,13 @@
+# BlinkDisk Core
+
+This is the backup engine used by the [BlinkDisk desktop app](https://github.com/blinkdisk/blinkdisk).
+Thanks to the Kopia team for the engine and the documentation below.
+
+See [Maintaining BlinkDisk Core](BLINKDISK.md) for the current upstream release, desktop build,
+compatibility checks and instructions for updating the fork.
+
+---
+
 Kopia
 =====
 
