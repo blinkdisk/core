@@ -136,8 +136,7 @@ func handleRepoCreate(ctx context.Context, rc requestContext) (any, *apiError) {
 	if err := repo.WriteSession(ctx, newRepo, repo.WriteSessionOptions{
 		Purpose: "handleRepoCreate",
 	}, func(ctx context.Context, w repo.RepositoryWriter) error {
-
-		if req.UserPolicy == nil {
+		if req.GlobalPolicy == nil {
 			req.GlobalPolicy = policy.DefaultPolicy
 		}
 
@@ -172,6 +171,8 @@ func handleRepoCreate(ctx context.Context, rc requestContext) (any, *apiError) {
 	if manager != nil && manager.vault != nil {
 		manager.refresh(ctx, true)
 	}
+
+	rc.rep = newRepo
 	return handleRepoStatus(ctx, rc)
 }
 
