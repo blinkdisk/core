@@ -14,6 +14,7 @@ import (
 	"github.com/kopia/kopia/internal/repotesting"
 	"github.com/kopia/kopia/repo"
 	"github.com/kopia/kopia/repo/content"
+	"github.com/kopia/kopia/repo/format"
 	"github.com/kopia/kopia/repo/maintenance"
 	"github.com/kopia/kopia/repo/manifest"
 	"github.com/kopia/kopia/repo/object"
@@ -133,13 +134,16 @@ func TestOwnershipChangeWithClockSkew(t *testing.T) {
 	}
 }
 
-type unavailableSnapshots struct {
+type snapshotListing struct {
 	repo.DirectRepository
+	before func() error
 }
 
-func (r unavailableSnapshots) FindManifests(ctx context.Context, labels map[string]string) ([]*manifest.EntryMetadata, error) {
+func (r snapshotListing) FindManifests(ctx context.Context, labels map[string]string) ([]*manifest.EntryMetadata, error) {
 	if labels["type"] == snapshot.ManifestType {
-		return nil, context.DeadlineExceeded
+		if err := r.before(); err != nil {
+			return nil, err
+		}
 	}
 	return r.DirectRepository.FindManifests(ctx, labels)
 }
@@ -151,12 +155,12 @@ func TestHandoffRechecksAfterRepairAndRetriesTransientFailures(t *testing.T) {
 	setup(t, old, true)
 	laptop := device(t, st, "new")
 	base := laptop.dr
-	laptop.dr = unavailableSnapshots{base}
+	laptop.dr = snapshotListing{base, func() error { return context.DeadlineExceeded }}
 	laptop.RequireVerification()
 	s := status(t, laptop)
 	confirm := Change{Revision: s.Revision, Mode: Manual, DeviceID: laptop.local.ID, Confirm: true}
 	require.ErrorIs(t, laptop.Update(ctx, confirm), context.DeadlineExceeded)
-	require.True(t, laptop.recheck.Load())
+	require.NotZero(t, New(base, vaultID, "").recheck.Load())
 	require.Empty(t, status(t, laptop).Issue)
 	require.Equal(t, old.profile(), status(t, old).Owner)
 	laptop.dr = base
@@ -175,7 +179,26 @@ func TestHandoffRechecksAfterRepairAndRetriesTransientFailures(t *testing.T) {
 	after := status(t, old)
 	require.Empty(t, after.Issue)
 	require.Equal(t, laptop.profile(), after.Owner)
-	require.False(t, laptop.recheck.Load())
+	require.Zero(t, New(base, vaultID, "").recheck.Load())
+}
+
+func TestRestoreFailureDuringVerificationRequiresAnotherCheck(t *testing.T) {
+	ctx := t.Context()
+	m := device(t, testStorage(t, vaultID), "owner")
+	setup(t, m, true)
+	base := m.dr
+	m.dr = snapshotListing{base, func() error {
+		m.RequireVerification()
+		return nil
+	}}
+	m.RequireVerification()
+	require.ErrorIs(t, m.Run(ctx, maintenance.ModeAuto), ErrBusy)
+	reopened := New(base, vaultID, "")
+	require.NotZero(t, reopened.recheck.Load())
+	require.True(t, status(t, reopened).LastFull.IsZero())
+	require.NoError(t, reopened.Run(ctx, maintenance.ModeAuto))
+	require.Zero(t, New(base, vaultID, "").recheck.Load())
+	require.False(t, status(t, reopened).LastFull.IsZero())
 }
 
 func TestLegacyProfileWithNoScheduleRequiresConfirmation(t *testing.T) {
@@ -211,46 +234,82 @@ func TestLegacyProfileWithNoScheduleRequiresConfirmation(t *testing.T) {
 // Two child checks must fail in the same walk, even on a lightly loaded test runner.
 type concurrentMissingObjects struct {
 	repo.DirectRepository
-	missing atomic.Int32
-	both    chan struct{}
+	missing    atomic.Int32
+	both       chan struct{}
+	unreadable map[object.ID]bool
+}
+
+func (r *concurrentMissingObjects) synchronize(ctx context.Context) {
+	if r.missing.Add(1) == 2 {
+		close(r.both)
+	}
+	select {
+	case <-r.both:
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (r *concurrentMissingObjects) OpenObject(ctx context.Context, id object.ID) (object.Reader, error) {
+	if r.unreadable[id] {
+		r.synchronize(ctx)
+		return nil, object.ErrObjectNotFound
+	}
+	return r.DirectRepository.OpenObject(ctx, id)
 }
 
 func (r *concurrentMissingObjects) VerifyObject(ctx context.Context, id object.ID) ([]content.ID, error) {
 	ids, err := r.DirectRepository.VerifyObject(ctx, id)
 	if err != nil {
-		if r.missing.Add(1) == 2 {
-			close(r.both)
-		}
-		select {
-		case <-r.both:
-		case <-ctx.Done():
-		case <-time.After(2 * time.Second):
-		}
+		r.synchronize(ctx)
 	}
 	return ids, err
 }
 
 func TestSeveralMissingFilesBlockHandoff(t *testing.T) {
+	testConcurrentMissingObjects(t, false)
+}
+
+func TestSeveralUnreadableDirectoriesBlockHandoff(t *testing.T) {
+	testConcurrentMissingObjects(t, true)
+}
+
+func testConcurrentMissingObjects(t *testing.T, directories bool) {
 	const id = vaultID
 	ctx, env := repotesting.NewEnvironment(t, repotesting.FormatNotImportant, repotesting.Options{
 		NewRepositoryOptions: func(o *repo.NewRepositoryOptions) { o.UniqueID = []byte(id) },
 	})
-	dr := &concurrentMissingObjects{DirectRepository: env.Repository.(repo.DirectRepository), both: make(chan struct{})}
+	dr := &concurrentMissingObjects{DirectRepository: env.Repository.(repo.DirectRepository), both: make(chan struct{}), unreadable: map[object.ID]bool{}}
 	m := New(dr, id, "")
 	p := maintenance.DefaultParams()
 	p.Owner = "test@retired"
 	stamp := fs.UTCTimestampFromTime(dr.Time())
-	var builder snapshotfs.DirManifestBuilder
-	for i := 1; i <= 4; i++ {
-		oid, err := object.ParseID(fmt.Sprintf("%064x", i))
-		require.NoError(t, err)
-		builder.AddEntry(&snapshot.DirEntry{Name: fmt.Sprintf("example-%02d", i), Type: snapshot.EntryTypeFile, FileSize: 16, ModTime: stamp, ObjectID: oid})
-	}
-	dir := builder.Build(stamp, "")
 	require.NoError(t, repo.WriteSession(ctx, dr, repo.WriteSessionOptions{}, func(ctx context.Context, w repo.RepositoryWriter) error {
 		if err := maintenance.SetParams(ctx, w, &p); err != nil {
 			return err
 		}
+		var builder snapshotfs.DirManifestBuilder
+		for i := 1; i <= 4; i++ {
+			name := fmt.Sprintf("example-%02d", i)
+			if directories {
+				// Index entries are intact, but reading the directories fails.
+				var child snapshotfs.DirManifestBuilder
+				dir := child.Build(fs.UTCTimestampFromTime(w.Time().Add(time.Duration(i)*time.Hour)), "")
+				oid, err := snapshotfs.WriteDirManifest(ctx, w, name, dir, "")
+				if err != nil {
+					return err
+				}
+				dr.unreadable[oid] = true
+				builder.AddEntry(&snapshot.DirEntry{Name: name, Type: snapshot.EntryTypeDirectory, ModTime: stamp, ObjectID: oid, DirSummary: dir.Summary})
+			} else {
+				oid, err := object.ParseID(fmt.Sprintf("%064x", i))
+				if err != nil {
+					return err
+				}
+				builder.AddEntry(&snapshot.DirEntry{Name: name, Type: snapshot.EntryTypeFile, FileSize: 16, ModTime: stamp, ObjectID: oid})
+			}
+		}
+		dir := builder.Build(stamp, "")
 		root, err := snapshotfs.WriteDirManifest(ctx, w, "folder", dir, "")
 		if err != nil {
 			return err
@@ -264,6 +323,7 @@ func TestSeveralMissingFilesBlockHandoff(t *testing.T) {
 	before, err := m.Status(ctx)
 	require.NoError(t, err)
 	m.RequireVerification()
+	m = New(dr, id, "") // restart after the restore failure, before maintenance
 	err = m.Update(ctx, Change{Revision: before.Revision, Mode: Manual, DeviceID: before.LocalID, Confirm: true})
 	require.GreaterOrEqual(t, dr.missing.Load(), int32(2))
 	require.ErrorIs(t, err, ErrIndex)
@@ -279,4 +339,38 @@ func TestSeveralMissingFilesBlockHandoff(t *testing.T) {
 	next, err := reopened.Next(ctx)
 	require.NoError(t, err)
 	require.True(t, next.IsZero())
+}
+
+func TestStaleListingCannotOverwriteNewAssignment(t *testing.T) {
+	ctx, env := repotesting.NewEnvironment(t, format.FormatVersion1, repotesting.Options{
+		NewRepositoryOptions: func(o *repo.NewRepositoryOptions) { o.UniqueID = []byte(vaultID) },
+	})
+	a := New(env.Repository.(repo.DirectRepository), vaultID, "")
+	setup(t, a, true)
+
+	file := filepath.Join(t.TempDir(), "laptop.config")
+	require.NoError(t, repo.Connect(ctx, file, env.RepositoryWriter.BlobStorage(), env.Password, &repo.ConnectOptions{
+		ClientOptions: repo.ClientOptions{Username: "ana", Hostname: "laptop"},
+		CachingOptions: content.CachingOptions{
+			CacheDirectory: t.TempDir(), ContentCacheSizeBytes: 64 << 20, MaxListCacheDuration: 30,
+		},
+	}))
+	r, err := repo.Open(ctx, file, env.Password, &repo.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { r.Close(context.Background()) })
+	b := New(r.(repo.DirectRepository), vaultID, "")
+	s := status(t, b)
+	require.Equal(t, Automatic, s.Mode)
+	require.NoError(t, a.Update(ctx, Change{Revision: s.Revision, Mode: Manual, DeviceID: a.local.ID, Confirm: true}))
+	require.Equal(t, Manual, status(t, a).Mode)
+
+	// The regular list cache still contains Auto. A stale change on B must be rejected under the claim.
+	err = b.Update(ctx, Change{Revision: s.Revision, Mode: Manual, DeviceID: b.local.ID, Confirm: true})
+	require.ErrorIs(t, err, ErrConflict)
+	require.NoError(t, b.Refresh(ctx))
+	got, err := b.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, Manual, got.Mode)
+	require.Equal(t, a.local.ID, got.OwnerID)
+	require.Equal(t, a.local.ID, status(t, a).OwnerID)
 }

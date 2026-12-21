@@ -1,6 +1,7 @@
 package vaultmaintenance
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,18 +14,23 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/kopia/kopia/internal/gather"
+	"github.com/kopia/kopia/internal/listcache"
 	"github.com/kopia/kopia/repo"
 	"github.com/kopia/kopia/repo/blob"
 	"github.com/kopia/kopia/repo/blob/bdc"
 	"github.com/kopia/kopia/repo/blob/s3"
+	"github.com/kopia/kopia/repo/format"
+	"github.com/kopia/kopia/repo/maintenance"
 )
 
 const (
 	claimPrefix   blob.ID = "blinkdisk-maintenance-"
 	recoveryDelay         = 24 * time.Hour
+	indexWarning          = claimPrefix + "index-warning"
 )
 
 var (
+	ErrProfile  = errors.New("cannot access the local maintenance profile")
 	ErrIndex    = errors.New("maintenance paused after an index error")
 	ErrClock    = errors.New("synchronize this computer's clock before changing maintenance")
 	ErrBusy     = errors.New("maintenance is already in progress")
@@ -37,9 +43,13 @@ var (
 // Only enable unattended failover on stores known to implement the read-after-
 // write and atomic listing guarantees in blob.Storage. An arbitrary S3-compatible
 // endpoint or a mounted sync service may have different consistency semantics.
-func coordinatedStorage(ci blob.ConnectionInfo) bool {
+func coordinatedStorage(ci blob.ConnectionInfo, provider string) bool {
 	switch ci.Type {
-	case "bdc", "filesystem", "gcs", "azureBlob":
+	case "filesystem":
+		// Paths on internal disks can also be synced folders or network
+		// mounts. Only an explicitly portable disk can move between hosts.
+		return provider == "EXTERNAL_DRIVE"
+	case "bdc", "gcs", "azureBlob":
 		return true
 	case "s3":
 		opts, ok := ci.Config.(*s3.Options)
@@ -62,8 +72,7 @@ func recoveryToken(claims []blob.Metadata, now time.Time) string {
 		return ""
 	}
 	for _, c := range claims {
-		suffix, ok := strings.CutPrefix(string(c.BlobID), string(claimPrefix))
-		if !ok || uuid.Validate(suffix) != nil || c.Timestamp.IsZero() || now.Sub(c.Timestamp) < recoveryDelay {
+		if !isClaim(c.BlobID) || c.Timestamp.IsZero() || now.Sub(c.Timestamp) < recoveryDelay {
 			return ""
 		}
 	}
@@ -71,9 +80,47 @@ func recoveryToken(claims []blob.Metadata, now time.Time) string {
 	return digest(claims)
 }
 
-func (m *Manager) checkCloud(ctx context.Context) error {
-	if m.dr.BlobReader().ConnectionInfo().Type != "bdc" {
+func isClaim(id blob.ID) bool {
+	suffix, ok := strings.CutPrefix(string(id), string(claimPrefix))
+	return ok && len(suffix) == 36 && uuid.Validate(suffix) == nil
+}
+
+// A repository refresh invalidates the epoch state, but may still reuse
+// cached blob lists from before the previous owner released its claim.
+func freshListing(ctx context.Context) context.Context {
+	return bdc.RequireCompleteListing(listcache.WithForcedRefresh(ctx))
+}
+
+func (m *Manager) isCloud() bool {
+	return m.dr.BlobReader().ConnectionInfo().Type == "bdc"
+}
+
+// A disconnected drive and a missing pack both return ErrBlobNotFound.
+// Check the uncached repository ID because the same path can also be reused
+// by another drive while this process is running.
+func (m *Manager) checkDrive(ctx context.Context) error {
+	st := m.dr.BlobReader()
+	if st.ConnectionInfo().Type != "filesystem" {
 		return nil
+	}
+	var data gather.WriteBuffer
+	defer data.Close()
+	if err := st.GetBlob(ctx, format.KopiaRepositoryBlobID, 0, -1, &data); err != nil {
+		return err
+	}
+	header, err := format.ParseKopiaRepositoryJSON(data.ToByteSlice())
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(header.UniqueID, m.dr.UniqueID()) {
+		return repo.ErrRepositoryIDMismatch
+	}
+	return nil
+}
+
+func (m *Manager) checkStorage(ctx context.Context) error {
+	if !m.isCloud() {
+		return m.checkDrive(ctx)
 	}
 	_, err := blob.ListAllBlobs(bdc.RequireCompleteListing(ctx), m.dr.BlobReader(), claimPrefix)
 	return err
@@ -81,17 +128,19 @@ func (m *Manager) checkCloud(ctx context.Context) error {
 
 // Kopia merges tombstones only when they are strictly newer than the entry
 // they remove. A lagging client could otherwise leave two live owners.
-func (m *Manager) checkManifests(ctx context.Context) error {
+func (m *Manager) checkManifests(ctx context.Context, resolve bool) error {
 	for _, labels := range []map[string]string{{"type": "maintenance"}, preferenceLabels()} {
 		md, err := m.dr.FindManifests(ctx, labels)
 		if err != nil {
 			return err
 		}
-		if len(md) > 1 {
+		if len(md) > 1 && !resolve {
 			return ErrConflict
 		}
-		if len(md) == 1 && md[0].ModTime.After(m.dr.Time()) {
-			return ErrClock
+		for _, entry := range md {
+			if entry.ModTime.After(m.dr.Time()) {
+				return ErrClock
+			}
 		}
 	}
 	return nil
@@ -101,7 +150,7 @@ func (m *Manager) verifyWrite(ctx context.Context, expected *state) error {
 	if err := m.dr.Refresh(ctx); err != nil {
 		return err
 	}
-	if err := m.checkManifests(ctx); err != nil {
+	if err := m.checkManifests(ctx, false); err != nil {
 		return err
 	}
 	current, err := m.read(ctx, m.dr)
@@ -114,94 +163,103 @@ func (m *Manager) verifyWrite(ctx context.Context, expected *state) error {
 	return nil
 }
 
-// An active full cycle can take longer than the recovery delay. Renew the
-// marker while it runs, and stop if this process loses its claim.
-func keepClaim(ctx context.Context, st blob.Storage, id blob.ID) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(recoveryDelay / 12)
-		defer ticker.Stop()
-		defer cancel()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if _, err := st.GetMetadata(ctx, id); err != nil {
-					return
-				}
-				if err := st.PutBlob(ctx, id, gather.FromSlice([]byte{1}), blob.PutOptions{}); err != nil {
-					return
-				}
-			}
+// A missing reference must also stop the other installations. Keep this
+// warning outside the index we cannot trust. It contains no customer data.
+func listClaims(ctx context.Context, st blob.Reader) ([]blob.Metadata, []blob.ID, error) {
+	all, err := blob.ListAllBlobs(bdc.RequireCompleteListing(ctx), st, claimPrefix)
+	var warnings []blob.ID
+	claims := slices.DeleteFunc(all, func(md blob.Metadata) bool {
+		suffix, ok := strings.CutPrefix(string(md.BlobID), string(indexWarning)+"-")
+		if md.BlobID == indexWarning || (ok && len(suffix) == 36 && uuid.Validate(suffix) == nil) {
+			warnings = append(warnings, md.BlobID)
 		}
-	}()
-	return ctx, func() {
-		cancel()
-		<-done
-	}
+		return !isClaim(md.BlobID)
+	})
+	return claims, warnings, err
 }
 
-func (m *Manager) acquire(ctx context.Context, st blob.Storage, id blob.ID, change *Change) error {
+// Each incident gets its own random name. A verification may only clear
+// warnings already visible when it started, never a concurrent report.
+func (m *Manager) publishWarning(ctx context.Context, st blob.Storage) error {
+	version := m.recheck.Load()
+	id := indexWarning + "-" + blob.ID(uuid.NewString())
 	if err := st.PutBlob(ctx, id, gather.FromSlice([]byte{1}), blob.PutOptions{}); err != nil {
 		return err
 	}
-	claims, err := blob.ListAllBlobs(ctx, st, claimPrefix)
+	m.profileMu.Lock()
+	if m.recheck.Load() == version {
+		// Once published, the shared marker is authoritative. A repair on
+		// another computer must also unblock this installation. Keep the
+		// local recheck so our next run still verifies its own view.
+		m.pendingWarning.Store(false)
+		m.indexProblem.Store(false)
+	}
+	m.profileMu.Unlock()
+	m.persistCheck(ctx)
+	return nil
+}
+
+func (m *Manager) acquire(ctx context.Context, st blob.Storage, id blob.ID, change *Change) ([]blob.ID, error) {
+	if err := st.PutBlob(ctx, id, gather.FromSlice([]byte{1}), blob.PutOptions{}); err != nil {
+		return nil, err
+	}
+	claims, warnings, err := listClaims(ctx, st)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	i := slices.IndexFunc(claims, func(md blob.Metadata) bool { return md.BlobID == id })
 	if i < 0 {
-		return ErrBusy
+		return nil, ErrBusy
 	}
-	if offset := m.dr.Time().Sub(claims[i].Timestamp); offset < -5*time.Minute || offset > 5*time.Minute {
-		return ErrClock
+	// Kopia refuses maintenance outside these bounds. Check before changing
+	// the owner or advancing its schedule, using this fresh storage write.
+	storageTime := claims[i].Timestamp
+	if maintenance.CheckClockSkew(m.dr.Time(), storageTime) != nil {
+		return nil, ErrClock
 	}
 	if change == nil || change.Recover == "" {
 		if len(claims) != 1 {
-			return ErrBusy
+			return nil, ErrBusy
 		}
-		return nil
+		return warnings, nil
 	}
 
 	// Keep our own claim visible throughout recovery. A newly active claim or
 	// a changed assignment invalidates the user's confirmation.
 	if err := m.dr.Refresh(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	if err := m.checkManifests(ctx); err != nil {
-		return err
+	if err := m.checkManifests(ctx, change != nil && change.Resolve); err != nil {
+		return nil, err
 	}
 	s, err := m.read(ctx, m.dr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if s.revision() != change.Revision {
-		return ErrConflict
+		return nil, ErrConflict
 	}
-	claims, err = blob.ListAllBlobs(ctx, st, claimPrefix)
+	claims, _, err = listClaims(ctx, st)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	old := slices.DeleteFunc(claims, func(md blob.Metadata) bool { return md.BlobID == id })
-	if recoveryToken(old, m.dr.Time()) != change.Recover {
-		return ErrConflict
+	if recoveryToken(old, storageTime) != change.Recover {
+		return nil, ErrConflict
 	}
 	for _, c := range old {
 		if err := st.DeleteBlob(ctx, c.BlobID); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	remaining, err := blob.ListAllBlobs(ctx, st, claimPrefix)
+	remaining, warnings, err := listClaims(ctx, st)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(remaining) != 1 || remaining[0].BlobID != id {
-		return ErrBusy
+		return nil, ErrBusy
 	}
-	return nil
+	return warnings, nil
 }
 
 // Publish one unique intent per contender before listing. Only a sole visible
@@ -209,33 +267,52 @@ func (m *Manager) acquire(ctx context.Context, st blob.Storage, id blob.ID, chan
 // strongly consistent store they cannot both enter. Keep the claim until all
 // writers have flushed, including on cancellation and failed maintenance.
 func (m *Manager) exclusive(ctx context.Context, change *Change, fn func(context.Context, *state) error) error {
-	if !m.op.TryLock() {
+	if m.local.ID == "" {
+		return ErrProfile
+	}
+	if change == nil {
+		// A scheduled task may have raced a local refresh. Finish the
+		// refresh before checking the assignment again under the claim.
+		m.op.Lock()
+		m.background.Lock()
+	} else if !m.tryLockIdle() {
 		return ErrBusy
 	}
-	defer m.op.Unlock()
-	ctx = bdc.RequireCompleteListing(ctx)
-	if err := m.checkCloud(ctx); err != nil {
+	defer m.unlockOperation()
+	return m.exclusiveLocked(ctx, change, fn)
+}
+
+func (m *Manager) exclusiveLocked(ctx context.Context, change *Change, fn func(context.Context, *state) error) error {
+	ctx = freshListing(ctx)
+	if err := m.checkDrive(ctx); err != nil {
 		return err
 	}
-	return repo.DirectWriteSession(ctx, m.dr, repo.WriteSessionOptions{Purpose: "maintenanceClaim"}, func(ctx context.Context, w repo.DirectRepositoryWriter) error {
-		st := w.BlobStorage()
-		id := claimPrefix + blob.ID(uuid.NewString())
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			if err := st.DeleteBlob(cleanup, id); err != nil && !errors.Is(err, blob.ErrBlobNotFound) {
-				log(cleanup).Warn("Could not release the maintenance claim")
-			}
-		}()
-		if err := m.acquire(ctx, st, id, change); err != nil {
+	claims, _, err := listClaims(ctx, m.dr.BlobReader())
+	if err != nil {
+		return err
+	}
+	if len(claims) > 0 && (change == nil || change.Recover == "") {
+		if err := m.cleanupInterrupted(ctx); err != nil {
 			return err
 		}
+		if claims, _, err = listClaims(ctx, m.dr.BlobReader()); err != nil {
+			return err
+		}
+		if len(claims) > 0 {
+			return ErrBusy
+		}
+	}
+	return m.localClaim(ctx, func(ctx context.Context, st blob.Storage, id blob.ID) error {
 		ctx, stop := keepClaim(ctx, st, id)
 		defer stop()
+		warnings, err := m.acquire(ctx, st, id, change)
+		if err != nil {
+			return err
+		}
 		if err := m.dr.Refresh(ctx); err != nil {
 			return err
 		}
-		if err := m.checkManifests(ctx); err != nil {
+		if err := m.checkManifests(ctx, change != nil && change.Resolve); err != nil {
 			return err
 		}
 		s, err := m.read(ctx, m.dr)
@@ -243,12 +320,28 @@ func (m *Manager) exclusive(ctx context.Context, change *Change, fn func(context
 			return err
 		}
 
+		s.warnings = warnings
+		s.quarantined = len(warnings) != 0
 		before, revision := digest(s.preference), s.revision()
 		if err = fn(ctx, s); err != nil {
+			if errors.Is(err, ErrIndex) && m.pendingWarning.Load() && s.Mode != External {
+				if markErr := m.publishWarning(ctx, st); markErr != nil {
+					log(ctx).Warn("Could not share the maintenance warning with other computers")
+				}
+			}
 			return err
 		}
 		if before != digest(s.preference) || revision != s.revision() {
-			return m.verifyWrite(ctx, s)
+			if err := m.verifyWrite(ctx, s); err != nil {
+				return err
+			}
+		}
+		if !s.quarantined {
+			for _, warning := range warnings {
+				if err := st.DeleteBlob(ctx, warning); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})

@@ -163,6 +163,7 @@ func (s *Server) SetupHTMLUIAPIHandlers(m *mux.Router) {
 	m.HandleFunc("/api/v1/repo/algorithms", s.handleUIPossiblyNotConnected(handleRepoSupportedAlgorithms)).Methods(http.MethodGet)
 	m.HandleFunc("/api/v1/repo/maintenance", s.handleUI(s.handleMaintenance)).Methods(http.MethodGet, http.MethodPut)
 	m.HandleFunc("/api/v1/repo/maintenance/run", s.handleUI(s.handleMaintenance)).Methods(http.MethodPost)
+	m.HandleFunc("/api/v1/repo/maintenance/verify", s.handleUI(s.handleMaintenanceVerify)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/repo/throttle", s.handleUI(handleRepoGetThrottle)).Methods(http.MethodGet)
 	m.HandleFunc("/api/v1/repo/throttle", s.handleUI(handleRepoSetThrottle)).Methods(http.MethodPut)
 
@@ -502,9 +503,10 @@ func (s *Server) refreshLocked(ctx context.Context) error {
 		return errors.Wrap(err, "unable to sync sources")
 	}
 
-	if s.maint != nil {
-		s.maint.refresh(ctx, false)
+	if s.vaultMaintenance != nil {
 		s.vaultMaintenance.RequestCheck()
+	} else if s.maint != nil {
+		s.maint.refresh(ctx, false)
 	}
 
 	return nil
@@ -646,6 +648,12 @@ func (s *Server) SetRepository(ctx context.Context, rep repo.Repository) error {
 		go s.sched.Stop()
 
 		s.sched = nil
+
+		// Start releasing any active storage claim while the mount and
+		// backup managers are still shutting down.
+		if s.maint != nil {
+			s.maint.cancelCtx()
+		}
 
 		s.unmountAllLocked(ctx)
 

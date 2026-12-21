@@ -249,6 +249,7 @@ func openWithConfig(ctx context.Context, st blob.Storage, cliOpts ClientOptions,
 
 	mr := metrics.NewRegistry()
 	st = storagemetrics.NewWrapper(st, mr)
+	st = beforeop.NewWriteGuardWrapper(st)
 
 	cacheDuration := cliOpts.FormatBlobCacheDuration
 	if len(expectedUniqueID) > 0 {

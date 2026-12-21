@@ -168,7 +168,7 @@ func (s *bdcStorage) DeleteBlob(ctx context.Context, id blob.ID) error {
 }
 
 // ErrUnverifiedListing prevents compaction on servers which may omit pages.
-var ErrUnverifiedListing = errors.New("CloudBlink cannot confirm a complete blob listing")
+var ErrUnverifiedListing = errors.Wrap(blob.ErrIncompleteListing, "CloudBlink cannot confirm a complete blob listing")
 
 type requirePagingKey struct{}
 

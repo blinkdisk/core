@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/kopia/kopia/repo"
-	"github.com/kopia/kopia/repo/blob"
 	"github.com/kopia/kopia/repo/blob/bdc"
 	"github.com/kopia/kopia/repo/maintenance"
 )
@@ -30,6 +29,7 @@ type Status struct {
 	Overdue      bool      `json:"overdue"`
 	Running      bool      `json:"running"`
 	Busy         bool      `json:"busy"`
+	Conflict     bool      `json:"conflict,omitempty"`
 	Recover      string    `json:"recover,omitempty"`
 	Failed       bool      `json:"failed"`
 	Issue        string    `json:"issue,omitempty"`
@@ -50,13 +50,14 @@ type Change struct {
 	Mode     string `json:"mode"`
 	DeviceID string `json:"deviceId"`
 	Confirm  bool   `json:"confirm"`
+	Resolve  bool   `json:"resolve"`
 	Recover  string `json:"recover"`
 	Full     *Cycle `json:"full,omitempty"`
 	Quick    *Cycle `json:"quick,omitempty"`
 }
 
 func (s *state) revision() string {
-	return digest([]any{s.params, s.Mode, s.OwnerID, s.Version, s.AllowHandoff})
+	return digest([]any{s.params, s.Mode, s.OwnerID, s.Version, s.AllowHandoff, s.conflicts})
 }
 
 func cycle(p maintenance.CycleParams) Cycle {
@@ -86,6 +87,7 @@ func (m *Manager) Status(ctx context.Context) (*Status, error) {
 		Coordinated:  m.coordinated(s),
 		Overdue:      s.overdue(now),
 		Running:      m.running.Load(),
+		Conflict:     s.conflicts != "",
 		Failed: s.params.FullCycle.Enabled && s.FullFailures > 0 ||
 			s.params.QuickCycle.Enabled && s.QuickFailures > 0 || m.failed.Load(),
 		Legacy:    s.OwnerID == "" && m.native && !s.AllowHandoff && s.Mode != External,
@@ -104,17 +106,26 @@ func (m *Manager) Status(ctx context.Context) (*Status, error) {
 	if status.Quick.Seconds <= 0 && !status.Quick.Enabled {
 		status.Quick.Seconds = cycle(defaults.QuickCycle).Seconds
 	}
+	if status.Imported && s.Version == 0 && s.Owner == m.profile() && !m.importReviewed.Load() &&
+		(status.Full.Enabled || status.Quick.Enabled) {
+		// Before opt-in was introduced, the matching profile alone allowed
+		// BlinkDisk to run maintenance for a Kopia repository.
+		status.Issue = "reviewKopia"
+	}
+	if status.Conflict {
+		status.Issue = "conflict"
+	}
 	if m.clockSkew.Load() {
 		status.Issue = "clock"
 	}
-	if m.spaceFull.Load() {
+	if m.storageRetryAt.Load() != 0 {
 		status.Issue = "storageFull"
 	}
-	if m.indexProblem.Load() || s.InvalidIndex {
+	if m.indexProblem.Load() || s.InvalidIndex && s.Mode != External {
 		status.Issue = "index"
 	}
 	if !status.Running {
-		claims, err := blob.ListAllBlobs(bdc.RequireCompleteListing(ctx), m.dr.BlobReader(), claimPrefix)
+		claims, warnings, err := listClaims(ctx, m.dr.BlobReader())
 		if errors.Is(err, bdc.ErrUnverifiedListing) {
 			status.Issue = "cloudUpdate"
 			status.Coordinated = false
@@ -123,15 +134,31 @@ func (m *Manager) Status(ctx context.Context) (*Status, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(warnings) != 0 && s.Mode != External {
+			status.Issue = "index"
+			status.Failed = true
+		}
 		status.Busy = len(claims) > 0
 		status.Recover = recoveryToken(claims, now)
 	}
-	status.Attention = !status.Running && (s.repeatedFailure() || status.Issue != "" || status.Recover != "" ||
-		(status.Overdue && !status.Busy && (!m.canTransfer(s) || status.Failed)))
+	if m.local.ID == "" || m.profileIssue.Load() {
+		status.Issue = "profile"
+	}
+	needsHandoff := !status.ThisComputer && !m.canTransfer(s)
+	if needsHandoff && status.Coordinated && s.Mode == Automatic && !status.Eligible {
+		// A computer used only to restore files shouldn't prompt for a
+		// manual takeover while another recent backup computer can do it.
+		needsHandoff = !slices.ContainsFunc(devices[1:], func(d Device) bool {
+			age := now.Sub(d.LastSeen)
+			return d.ID != s.OwnerID && d.Eligible && age >= -5*time.Minute && age <= 24*time.Hour
+		})
+	}
+	status.Attention = !status.Running && (status.Issue != "" || status.Recover != "" ||
+		!status.Busy && (s.repeatedFailure() || status.Overdue && (needsHandoff || status.Failed)))
 	return status, nil
 }
 
-func updateCycle(p *maintenance.CycleParams, next *time.Time, c *Cycle, now time.Time) error {
+func updateCycle(p *maintenance.CycleParams, next, planned *time.Time, c *Cycle, now time.Time) error {
 	if c == nil || *c == cycle(*p) {
 		return nil
 	}
@@ -145,11 +172,19 @@ func updateCycle(p *maintenance.CycleParams, next *time.Time, c *Cycle, now time
 		interval = time.Duration(c.Seconds) * time.Second
 	}
 	if c.Enabled {
-		// A date beyond the current interval may be an explicit Kopia pause.
-		if next.IsZero() || !p.Enabled && !next.After(now) {
+		// Kopia stores pauses and ordinary deadlines in the same field.
+		// Only move a future deadline we can identify as our own.
+		switch {
+		case next.IsZero() || !p.Enabled && !next.After(now):
 			*next = now.Add(interval)
-		} else if !next.After(now.Add(p.Interval)) {
+			*planned = *next
+		case next.After(now) && next.Equal(*planned):
 			*next = next.Add(interval - p.Interval)
+			if next.Before(now) {
+				// Changing the interval cannot make a current owner a week late.
+				*next = now
+			}
+			*planned = *next
 		}
 	}
 	p.Enabled = c.Enabled
@@ -158,11 +193,14 @@ func updateCycle(p *maintenance.CycleParams, next *time.Time, c *Cycle, now time
 }
 
 func (m *Manager) Update(ctx context.Context, c Change) error {
-	if c.Recover != "" && (!c.Confirm || c.DeviceID != m.local.ID || c.Import ||
+	if (c.Recover != "" || c.Resolve) && (!c.Confirm || c.DeviceID != m.local.ID || c.Import ||
 		(c.Mode != Manual && (c.Mode != Automatic || !m.eligible.Load())) || c.Full != nil || c.Quick != nil) {
 		return ErrInvalid
 	}
 	err := m.exclusive(ctx, &c, func(ctx context.Context, s *state) error {
+		if c.Resolve != (s.conflicts != "") {
+			return ErrConflict
+		}
 		if c.Import {
 			// Re-importing a vault must not override its existing shared decision.
 			if s.Version != 0 || m.native {
@@ -176,6 +214,12 @@ func (m *Manager) Update(ctx context.Context, c Change) error {
 		}
 		if s.Mode == External && !c.Confirm {
 			return ErrConfirm
+		}
+		suspect := s.quarantined || s.InvalidIndex || m.indexProblem.Load()
+		if suspect && (!c.Confirm || c.DeviceID != m.local.ID) {
+			// Don't write ordinary preferences through an index that another
+			// computer has reported as incomplete.
+			return ErrIndex
 		}
 
 		previous := *s.params
@@ -203,7 +247,7 @@ func (m *Manager) Update(ctx context.Context, c Change) error {
 		default:
 			return ErrInvalid
 		}
-		if c.DeviceID != "" && (c.DeviceID != s.OwnerID || c.Recover != "") {
+		if c.DeviceID != "" && (c.DeviceID != s.OwnerID || c.Recover != "" || c.Resolve || suspect) {
 			if !c.Confirm {
 				return ErrConfirm
 			}
@@ -215,13 +259,14 @@ func (m *Manager) Update(ctx context.Context, c Change) error {
 			if i < 0 {
 				return ErrInvalid
 			}
-			if c.Recover != "" {
+			if c.Recover != "" || c.Resolve {
 				m.RequireVerification()
 			}
 			if err := m.verify(ctx, s, c.DeviceID == m.local.ID); err != nil {
 				return err
 			}
 			s.OwnerID, s.Owner = devices[i].ID, devices[i].Profile
+			s.conflicts = ""
 			s.params.Owner = s.Owner
 			s.resetFailures()
 		}
@@ -231,15 +276,15 @@ func (m *Manager) Update(ctx context.Context, c Change) error {
 				s.Since = m.dr.Time()
 			}
 		}
-		if err := updateCycle(&s.params.QuickCycle, &s.schedule.NextQuickMaintenanceTime, c.Quick, m.dr.Time()); err != nil {
+		if err := updateCycle(&s.params.QuickCycle, &s.schedule.NextQuickMaintenanceTime, &s.PlannedQuick, c.Quick, m.dr.Time()); err != nil {
 			return err
 		}
-		if err := updateCycle(&s.params.FullCycle, &s.schedule.NextFullMaintenanceTime, c.Full, m.dr.Time()); err != nil {
+		if err := updateCycle(&s.params.FullCycle, &s.schedule.NextFullMaintenanceTime, &s.PlannedFull, c.Full, m.dr.Time()); err != nil {
 			return err
 		}
 		return repo.DirectWriteSession(ctx, m.dr, repo.WriteSessionOptions{Purpose: "maintenanceSettings"}, func(ctx context.Context, w repo.DirectRepositoryWriter) error {
 			changedCycles := s.params.QuickCycle != previous.QuickCycle || s.params.FullCycle != previous.FullCycle
-			if s.params.Owner != previous.Owner || changedCycles {
+			if c.Resolve || s.params.Owner != previous.Owner || changedCycles {
 				if err := maintenance.SetParams(ctx, w, s.params); err != nil {
 					return err
 				}
@@ -264,7 +309,6 @@ func (m *Manager) Update(ctx context.Context, c Change) error {
 			return maintenance.SetSchedule(ctx, w, s.schedule)
 		})
 	})
-	m.clockSkew.Store(errors.Is(err, ErrClock))
-	m.spaceFull.Store(errors.Is(err, blob.ErrStorageFull))
+	m.recordWriteResult(err)
 	return err
 }

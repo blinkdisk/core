@@ -16,6 +16,7 @@ import (
 	"github.com/kopia/kopia/internal/stats"
 	"github.com/kopia/kopia/internal/units"
 	"github.com/kopia/kopia/repo"
+	"github.com/kopia/kopia/repo/blob"
 	"github.com/kopia/kopia/repo/content"
 	"github.com/kopia/kopia/repo/logging"
 	"github.com/kopia/kopia/repo/maintenance"
@@ -35,6 +36,12 @@ func VerifyReferences(ctx context.Context, dr repo.DirectRepository) error {
 	return findInUseContentIDs(ctx, dr.LogManager().NewLogger("maintenance-check"), dr, nil)
 }
 
+// IsMissingReference distinguishes a missing object, content or pack from
+// transient read errors and errors writing to the restore destination.
+func IsMissingReference(err error) bool {
+	return errors.Is(err, content.ErrContentNotFound) || errors.Is(err, object.ErrObjectNotFound) || errors.Is(err, blob.ErrBlobNotFound)
+}
+
 func findInUseContentIDs(ctx context.Context, log *contentlog.Logger, rep repo.Repository, used *bigmap.Set) error {
 	ids, err := snapshot.ListSnapshotManifests(ctx, rep, nil, nil)
 	if err != nil {
@@ -50,12 +57,14 @@ func findInUseContentIDs(ctx context.Context, log *contentlog.Logger, rep repo.R
 	// missing-reference signal so a later optimization cannot obscure it.
 	var missing atomic.Bool
 	w, twerr := snapshotfs.NewTreeWalker(ctx, snapshotfs.TreeWalkerOptions{
+		ErrorCallback: func(err error) {
+			if IsMissingReference(err) {
+				missing.Store(true)
+			}
+		},
 		EntryCallback: func(ctx context.Context, _ fs.Entry, oid object.ID, _ string) error {
 			contentIDs, verr := rep.VerifyObject(ctx, oid)
 			if verr != nil {
-				if errors.Is(verr, content.ErrContentNotFound) || errors.Is(verr, object.ErrObjectNotFound) {
-					missing.Store(true)
-				}
 				return errors.Wrapf(verr, "error verifying %v", oid)
 			}
 
@@ -86,7 +95,7 @@ func findInUseContentIDs(ctx context.Context, log *contentlog.Logger, rep repo.R
 		}
 
 		if err := w.Process(ctx, root, ""); err != nil {
-			if missing.Load() && !errors.Is(err, content.ErrContentNotFound) && !errors.Is(err, object.ErrObjectNotFound) {
+			if missing.Load() && !IsMissingReference(err) {
 				return errors.Wrapf(content.ErrContentNotFound, "error processing snapshot root: %v", err)
 			}
 			return errors.Wrap(err, "error processing snapshot root")

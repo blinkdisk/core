@@ -19,6 +19,10 @@ var log = logging.Module("blob")
 // ErrStorageFull indicates a quota failure which retrying the same write cannot remedy.
 var ErrStorageFull = errors.New("STORAGE_FULL")
 
+// ErrIncompleteListing means the provider cannot guarantee a complete list.
+// Retrying the same listing must not keep an epoch refresh blocked forever.
+var ErrIncompleteListing = errors.New("incomplete blob listing")
+
 // ErrSetTimeUnsupported is returned by implementations of Storage that don't support SetTime.
 var ErrSetTimeUnsupported = errors.New("SetTime is not supported")
 

@@ -19,6 +19,7 @@ import (
 type srvMaintenance struct {
 	triggerChan chan maintenance.Mode
 	vault       *vaultmaintenance.Manager
+	lifetime    context.Context //nolint:containedctx
 	closed      chan struct{}
 	cancelCtx   context.CancelFunc
 	srv         maintenanceManagerServerInterface
@@ -32,6 +33,8 @@ type srvMaintenance struct {
 	cachedNextMaintenanceTime time.Time
 	//+checklocks:mu
 	nextMaintenanceNoEarlierThan time.Time
+	//+checklocks:mu
+	retryDelay time.Duration
 }
 
 type maintenanceManagerServerInterface interface {
@@ -73,8 +76,21 @@ func (s *srvMaintenance) afterFailedRun() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// make sure we don't run maintenance too often
-	s.nextMaintenanceNoEarlierThan = clock.Now().Add(s.minMaintenanceInterval)
+	// A transient preflight failure can otherwise restart a large snapshot
+	// walk every minute without ever reaching Kopia's schedule update.
+	delay := s.minMaintenanceInterval
+	if s.vault != nil {
+		s.retryDelay = min(time.Hour, max(time.Minute, 2*s.retryDelay))
+		delay = max(delay, s.retryDelay)
+	}
+	s.nextMaintenanceNoEarlierThan = clock.Now().Add(delay)
+}
+
+func (s *srvMaintenance) afterSuccessfulRun() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.retryDelay = 0
+	s.nextMaintenanceNoEarlierThan = time.Time{}
 }
 
 func (s *srvMaintenance) refresh(ctx context.Context, notify bool) {
@@ -82,15 +98,12 @@ func (s *srvMaintenance) refresh(ctx context.Context, notify bool) {
 		defer s.srv.refreshScheduler("maintenance schedule changed")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := s.refreshLocked(ctx); err != nil {
+	if err := s.refreshNext(ctx); err != nil {
 		userLog(ctx).Debugw("unable to refresh maintenance manager", "err", err)
 	}
 }
 
-func (s *srvMaintenance) refreshLocked(ctx context.Context) error {
+func (s *srvMaintenance) refreshNext(ctx context.Context) error {
 	var nmt time.Time
 	var err error
 	if s.vault != nil {
@@ -101,6 +114,11 @@ func (s *srvMaintenance) refreshLocked(ctx context.Context) error {
 	if err != nil {
 		return errors.Wrap(err, "unable to get next maintenance time")
 	}
+
+	// The backup scheduler reads this cache under the server lock. Never
+	// block it behind a network request to the maintenance store.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if !nmt.IsZero() && nmt.Before(s.nextMaintenanceNoEarlierThan) {
 		nmt = s.nextMaintenanceNoEarlierThan
@@ -149,6 +167,7 @@ func maybeStartMaintenanceManager(
 	m := srvMaintenance{
 		triggerChan:            make(chan maintenance.Mode, 1),
 		vault:                  vm,
+		lifetime:               mctx,
 		closed:                 make(chan struct{}),
 		srv:                    srv,
 		cancelCtx:              cancel,
@@ -160,8 +179,11 @@ func maybeStartMaintenanceManager(
 
 	userLog(ctx).Debug("starting maintenance manager")
 
-	m.refresh(ctx, false)
-	vm.RequestCheck()
+	if vm != nil {
+		vm.RequestCheck()
+	} else {
+		m.refresh(ctx, false)
+	}
 
 	go func() {
 		defer m.wg.Done()
@@ -193,6 +215,8 @@ func maybeStartMaintenanceManager(
 							srv.notificationTemplateOptions(),
 						)
 					}
+				} else if vm != nil {
+					m.afterSuccessfulRun()
 				}
 
 				m.refresh(mctx, true)

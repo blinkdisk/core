@@ -273,6 +273,9 @@ func handleRepoConnect(ctx context.Context, rc requestContext) (any, *apiError) 
 		}
 
 		rc.rep = opened
+		if manager := rc.srv.getMaintenance(opened); manager != nil {
+			manager.vault.ImportReviewed(ctx)
+		}
 		status := repoStatus(rc)
 		status.UniqueID = base64.StdEncoding.EncodeToString(direct.UniqueID())
 		return status, nil

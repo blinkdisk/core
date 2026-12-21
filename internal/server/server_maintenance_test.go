@@ -104,6 +104,18 @@ func TestServerMaintenance(t *testing.T) {
 	require.Greater(t, mm.nextMaintenanceTime().Sub(clock.Now()), 50*time.Second)
 }
 
+func TestVaultMaintenanceRetryBackoff(t *testing.T) {
+	m := &srvMaintenance{vault: &vaultmaintenance.Manager{}, minMaintenanceInterval: time.Minute}
+	for _, delay := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60} {
+		m.afterFailedRun()
+		require.WithinDuration(t, clock.Now().Add(delay*time.Minute), m.nextMaintenanceNoEarlierThan, time.Second)
+	}
+	m.afterSuccessfulRun()
+	require.Zero(t, m.nextMaintenanceNoEarlierThan)
+	m.afterFailedRun()
+	require.WithinDuration(t, clock.Now().Add(time.Minute), m.nextMaintenanceNoEarlierThan, time.Second)
+}
+
 func TestServerMaintenanceReadOnlyRepoConnection(t *testing.T) {
 	ctx, env := repotesting.NewEnvironment(t, repotesting.FormatNotImportant)
 

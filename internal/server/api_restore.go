@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"sync/atomic"
 
 	"github.com/pkg/errors"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/kopia/kopia/internal/uitask"
 	"github.com/kopia/kopia/snapshot/restore"
 	"github.com/kopia/kopia/snapshot/snapshotfs"
+	"github.com/kopia/kopia/snapshot/snapshotgc"
 )
 
 func restoreCounters(s restore.Stats) map[string]uitask.CounterValue {
@@ -23,6 +25,20 @@ func restoreCounters(s restore.Stats) map[string]uitask.CounterValue {
 		"Ignored Errors":       uitask.SimpleCounter(int64(s.IgnoredErrorCount)),
 		"Skipped Files":        uitask.SimpleCounter(int64(s.SkippedCount)),
 		"Skipped Bytes":        uitask.BytesCounter(s.SkippedTotalFileSize),
+	}
+}
+
+func (rc requestContext) reportRestoreError(err error, missing bool) {
+	if !missing && errors.Is(err, context.Canceled) {
+		return
+	}
+	if manager := rc.srv.beginMaintenanceRequest(rc.rep); manager != nil {
+		defer manager.wg.Done()
+		if missing {
+			manager.vault.ReportMissingReference(manager.lifetime)
+		} else {
+			manager.vault.RequireVerification()
+		}
 	}
 }
 
@@ -41,9 +57,7 @@ func handleRestore(ctx context.Context, rc requestContext) (any, *apiError) {
 
 	rootEntry, err := snapshotfs.FilesystemEntryFromIDWithPath(ctx, rep, req.Root, false)
 	if err != nil {
-		if manager := rc.srv.getMaintenance(rep); manager != nil {
-			manager.vault.RequireVerification()
-		}
+		rc.reportRestoreError(err, snapshotgc.IsMissingReference(err))
 		return nil, requestError(serverapi.ErrorMalformedRequest, "invalid root entry")
 	}
 
@@ -109,11 +123,15 @@ func handleRestore(ctx context.Context, rc requestContext) (any, *apiError) {
 			close(opt.Cancel)
 		})
 
-		st, err := restore.Entry(ctx, rep, out, rootEntry, opt)
-		if st.IgnoredErrorCount > 0 || err != nil && !errors.Is(err, context.Canceled) {
-			if manager := rc.srv.getMaintenance(rep); manager != nil {
-				manager.vault.RequireVerification()
+		var missing atomic.Bool
+		opt.ErrorCallback = func(err error) {
+			if snapshotgc.IsMissingReference(err) {
+				missing.Store(true)
 			}
+		}
+		st, err := restore.Entry(ctx, rep, out, rootEntry, opt)
+		if missing.Load() || st.IgnoredErrorCount > 0 || err != nil {
+			rc.reportRestoreError(err, missing.Load() || snapshotgc.IsMissingReference(err))
 		}
 		if err == nil {
 			ctrl.ReportCounters(restoreCounters(st))
