@@ -108,8 +108,13 @@ func updateSchedule(ctx context.Context, runParams RunParameters) error {
 	switch runParams.Mode {
 	case ModeFull:
 		// on full cycle, also update the quick cycle
-		s.NextFullMaintenanceTime = rep.Time().Add(p.FullCycle.Interval)
-		s.NextQuickMaintenanceTime = rep.Time().Add(p.QuickCycle.Interval)
+		// Keep a longer explicit pause, including when a manual full cycle runs.
+		if next := rep.Time().Add(p.FullCycle.Interval); s.NextFullMaintenanceTime.Before(next) {
+			s.NextFullMaintenanceTime = next
+		}
+		if next := rep.Time().Add(p.QuickCycle.Interval); s.NextQuickMaintenanceTime.Before(next) {
+			s.NextQuickMaintenanceTime = next
+		}
 		userLog(ctx).Debugf("scheduling next full cycle at %v", s.NextFullMaintenanceTime)
 		userLog(ctx).Debugf("scheduling next quick cycle at %v", s.NextQuickMaintenanceTime)
 

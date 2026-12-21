@@ -27,6 +27,7 @@ import (
 	"github.com/kopia/kopia/internal/scheduler"
 	"github.com/kopia/kopia/internal/serverapi"
 	"github.com/kopia/kopia/internal/uitask"
+	"github.com/kopia/kopia/internal/vaultmaintenance"
 	"github.com/kopia/kopia/notification"
 	"github.com/kopia/kopia/notification/notifydata"
 	"github.com/kopia/kopia/notification/notifytemplate"
@@ -97,6 +98,8 @@ type Server struct {
 	// +checklocks:serverMutex
 	maint *srvMaintenance
 	// +checklocks:serverMutex
+	vaultMaintenance *vaultmaintenance.Manager
+	// +checklocks:serverMutex
 	sourceManagers map[snapshot.SourceInfo]*sourceManager
 	// +checklocks:serverMutex
 	backupPause string
@@ -158,6 +161,8 @@ func (s *Server) SetupHTMLUIAPIHandlers(m *mux.Router) {
 	m.HandleFunc("/api/v1/repo/description", s.handleUI(handleRepoSetDescription)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/repo/disconnect", s.handleUI(handleRepoDisconnect)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/repo/algorithms", s.handleUIPossiblyNotConnected(handleRepoSupportedAlgorithms)).Methods(http.MethodGet)
+	m.HandleFunc("/api/v1/repo/maintenance", s.handleUI(s.handleMaintenance)).Methods(http.MethodGet, http.MethodPut)
+	m.HandleFunc("/api/v1/repo/maintenance/run", s.handleUI(s.handleMaintenance)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/repo/throttle", s.handleUI(handleRepoGetThrottle)).Methods(http.MethodGet)
 	m.HandleFunc("/api/v1/repo/throttle", s.handleUI(handleRepoSetThrottle)).Methods(http.MethodPut)
 
@@ -499,6 +504,7 @@ func (s *Server) refreshLocked(ctx context.Context) error {
 
 	if s.maint != nil {
 		s.maint.refresh(ctx, false)
+		s.vaultMaintenance.RequestCheck()
 	}
 
 	return nil
@@ -648,14 +654,14 @@ func (s *Server) SetRepository(ctx context.Context, rep repo.Repository) error {
 		s.stopAllSourceManagersLocked(ctx)
 		userLog(ctx).Debug("stopped all source managers")
 
-		if err := s.rep.Close(ctx); err != nil {
-			return errors.Wrap(err, "unable to close previous repository")
-		}
-
-		// stop maintenance manager
+		// Wait for any maintenance claim to be released before closing storage.
 		if s.maint != nil {
 			s.maint.stop(ctx)
 			s.maint = nil
+		}
+		s.vaultMaintenance = nil
+		if err := s.rep.Close(ctx); err != nil {
+			return errors.Wrap(err, "unable to close previous repository")
 		}
 	}
 
@@ -664,14 +670,17 @@ func (s *Server) SetRepository(ctx context.Context, rep repo.Repository) error {
 		return nil
 	}
 
+	dr, _ := rep.(repo.DirectRepository)
+	s.vaultMaintenance = vaultmaintenance.New(dr, s.options.VaultID, s.options.VaultProvider)
 	if err := s.syncSourcesLocked(ctx); err != nil {
 		s.stopAllSourceManagersLocked(ctx)
+		s.vaultMaintenance = nil
 		s.rep = nil
 
 		return err
 	}
 
-	s.maint = maybeStartMaintenanceManager(ctx, s.rep, s, s.options.MinMaintenanceInterval)
+	s.maint = maybeStartMaintenanceManager(s.rootctx, s.rep, s, s.options.MinMaintenanceInterval, s.vaultMaintenance)
 
 	s.sched = scheduler.Start(context.WithoutCancel(ctx), s.getSchedulerItems, scheduler.Options{
 		TimeNow:        clock.Now,
@@ -890,6 +899,8 @@ type Options struct {
 	UITitlePrefix            string
 	DebugScheduler           bool
 	BackupPause              string
+	VaultID                  string
+	VaultProvider            string
 	MinMaintenanceInterval   time.Duration
 	EnableErrorNotifications bool
 	NotifyTemplateOptions    notifytemplate.Options
@@ -1040,8 +1051,15 @@ func (s *Server) runSnapshotTask(ctx context.Context, src snapshot.SourceInfo, i
 	return err
 }
 
-func (s *Server) runMaintenanceTask(ctx context.Context, dr repo.DirectRepository) error {
-	return errors.Wrap(s.taskmgr.Run(ctx, "Maintenance", "Periodic maintenance", func(ctx context.Context, _ uitask.Controller) error {
+func (s *Server) runMaintenanceTask(ctx context.Context, dr repo.DirectRepository, vm *vaultmaintenance.Manager, mode maintenance.Mode) error {
+	description := "Periodic maintenance"
+	if mode == maintenance.ModeFull {
+		description = "Manual maintenance"
+	}
+	return errors.Wrap(s.taskmgr.Run(ctx, "Maintenance", description, func(ctx context.Context, _ uitask.Controller) error {
+		if vm != nil {
+			return vm.Run(ctx, mode)
+		}
 		return repo.DirectWriteSession(ctx, dr, repo.WriteSessionOptions{
 			Purpose: "periodicMaintenance",
 		}, func(ctx context.Context, w repo.DirectRepositoryWriter) error {
@@ -1116,7 +1134,7 @@ func (s *Server) getSchedulerItems(ctx context.Context, now time.Time) []schedul
 
 	if s.maint != nil {
 		// If we have a direct repository, add an item to run maintenance.
-		// If we're the owner then nextMaintenanceTime will be zero.
+		// A non-owner can also be scheduled to check for an overdue handoff.
 		if nextMaintenanceTime := s.maint.nextMaintenanceTime(); !nextMaintenanceTime.IsZero() {
 			result = append(result, scheduler.Item{
 				Description: "maintenance",

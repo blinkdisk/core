@@ -8,6 +8,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/kopia/kopia/internal/clock"
+	"github.com/kopia/kopia/internal/vaultmaintenance"
 	"github.com/kopia/kopia/notification"
 	"github.com/kopia/kopia/notification/notifydata"
 	"github.com/kopia/kopia/notification/notifytemplate"
@@ -16,7 +17,8 @@ import (
 )
 
 type srvMaintenance struct {
-	triggerChan chan struct{}
+	triggerChan chan maintenance.Mode
+	vault       *vaultmaintenance.Manager
 	closed      chan struct{}
 	cancelCtx   context.CancelFunc
 	srv         maintenanceManagerServerInterface
@@ -33,7 +35,7 @@ type srvMaintenance struct {
 }
 
 type maintenanceManagerServerInterface interface {
-	runMaintenanceTask(ctx context.Context, dr repo.DirectRepository) error
+	runMaintenanceTask(ctx context.Context, dr repo.DirectRepository, vm *vaultmaintenance.Manager, mode maintenance.Mode) error
 	refreshScheduler(reason string)
 	enableErrorNotifications() bool
 	notificationTemplateOptions() notifytemplate.Options
@@ -43,7 +45,7 @@ func (s *srvMaintenance) trigger() {
 	s.beforeRun()
 
 	select {
-	case s.triggerChan <- struct{}{}:
+	case s.triggerChan <- maintenance.ModeAuto:
 	default:
 	}
 }
@@ -89,12 +91,18 @@ func (s *srvMaintenance) refresh(ctx context.Context, notify bool) {
 }
 
 func (s *srvMaintenance) refreshLocked(ctx context.Context) error {
-	nmt, err := maintenance.TimeToAttemptNextMaintenance(ctx, s.dr)
+	var nmt time.Time
+	var err error
+	if s.vault != nil {
+		nmt, err = s.vault.Next(ctx)
+	} else {
+		nmt, err = maintenance.TimeToAttemptNextMaintenance(ctx, s.dr)
+	}
 	if err != nil {
 		return errors.Wrap(err, "unable to get next maintenance time")
 	}
 
-	if nmt.Before(s.nextMaintenanceNoEarlierThan) {
+	if !nmt.IsZero() && nmt.Before(s.nextMaintenanceNoEarlierThan) {
 		nmt = s.nextMaintenanceNoEarlierThan
 	}
 
@@ -116,6 +124,7 @@ func maybeStartMaintenanceManager(
 	rep repo.Repository,
 	srv maintenanceManagerServerInterface,
 	minMaintenanceInterval time.Duration,
+	vm *vaultmaintenance.Manager,
 ) *srvMaintenance {
 	// Check whether maintenance can be run and avoid unnecessarily starting a task that
 	// would fail later. Don't start a task when the repo is either:
@@ -138,7 +147,8 @@ func maybeStartMaintenanceManager(
 	mctx, cancel := context.WithCancel(ctx)
 
 	m := srvMaintenance{
-		triggerChan:            make(chan struct{}, 1),
+		triggerChan:            make(chan maintenance.Mode, 1),
+		vault:                  vm,
 		closed:                 make(chan struct{}),
 		srv:                    srv,
 		cancelCtx:              cancel,
@@ -151,24 +161,30 @@ func maybeStartMaintenanceManager(
 	userLog(ctx).Debug("starting maintenance manager")
 
 	m.refresh(ctx, false)
+	vm.RequestCheck()
 
 	go func() {
 		defer m.wg.Done()
 
 		for {
 			select {
-			case <-m.triggerChan:
+			case <-vm.Checks():
+				if err := vm.Check(mctx); err != nil {
+					userLog(ctx).Debugw("unable to check maintenance devices", "err", err)
+				}
+				m.refresh(mctx, true)
+			case mode := <-m.triggerChan:
 				userLog(ctx).Debug("starting maintenance task")
 
 				m.beforeRun()
 
 				t0 := clock.Now()
 
-				if err := srv.runMaintenanceTask(mctx, dr); err != nil {
+				if err := srv.runMaintenanceTask(mctx, dr, vm, mode); err != nil {
 					userLog(ctx).Debugw("maintenance task failed", "err", err)
 					m.afterFailedRun()
 
-					if srv.enableErrorNotifications() {
+					if srv.enableErrorNotifications() && !errors.Is(err, vaultmaintenance.ErrBusy) && !errors.Is(err, vaultmaintenance.ErrOwner) {
 						notification.Send(ctx,
 							rep,
 							"generic-error",

@@ -12,6 +12,7 @@ import (
 
 	"github.com/kopia/kopia/internal/clock"
 	"github.com/kopia/kopia/internal/repotesting"
+	"github.com/kopia/kopia/internal/vaultmaintenance"
 	"github.com/kopia/kopia/notification/notifytemplate"
 	"github.com/kopia/kopia/repo"
 	"github.com/kopia/kopia/repo/maintenance"
@@ -29,7 +30,7 @@ type testServer struct {
 	err error
 }
 
-func (s *testServer) runMaintenanceTask(ctx context.Context, dr repo.DirectRepository) error {
+func (s *testServer) runMaintenanceTask(ctx context.Context, dr repo.DirectRepository, _ *vaultmaintenance.Manager, _ maintenance.Mode) error {
 	s.runCounter.Add(1)
 
 	if s.log != nil {
@@ -75,7 +76,7 @@ func TestServerMaintenance(t *testing.T) {
 
 	ts := &testServer{log: t.Logf}
 
-	mm := maybeStartMaintenanceManager(ctx, env.RepositoryWriter, ts, time.Minute)
+	mm := maybeStartMaintenanceManager(ctx, env.RepositoryWriter, ts, time.Minute, nil)
 	require.Equal(t, time.Time{}, mm.nextMaintenanceNoEarlierThan)
 
 	defer mm.stop(ctx)
@@ -134,7 +135,7 @@ func TestServerMaintenanceReadOnlyRepoConnection(t *testing.T) {
 	env.MustReopen(t)
 
 	ts := &testServer{log: t.Logf}
-	mm := maybeStartMaintenanceManager(ctx, env.RepositoryWriter, ts, time.Minute)
+	mm := maybeStartMaintenanceManager(ctx, env.RepositoryWriter, ts, time.Minute, nil)
 
 	require.Nil(t, mm, "maintenance task should not be created on read-only repo")
 }

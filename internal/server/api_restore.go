@@ -41,6 +41,9 @@ func handleRestore(ctx context.Context, rc requestContext) (any, *apiError) {
 
 	rootEntry, err := snapshotfs.FilesystemEntryFromIDWithPath(ctx, rep, req.Root, false)
 	if err != nil {
+		if manager := rc.srv.getMaintenance(rep); manager != nil {
+			manager.vault.RequireVerification()
+		}
 		return nil, requestError(serverapi.ErrorMalformedRequest, "invalid root entry")
 	}
 
@@ -107,6 +110,11 @@ func handleRestore(ctx context.Context, rc requestContext) (any, *apiError) {
 		})
 
 		st, err := restore.Entry(ctx, rep, out, rootEntry, opt)
+		if st.IgnoredErrorCount > 0 || err != nil && !errors.Is(err, context.Canceled) {
+			if manager := rc.srv.getMaintenance(rep); manager != nil {
+				manager.vault.RequireVerification()
+			}
+		}
 		if err == nil {
 			ctrl.ReportCounters(restoreCounters(st))
 		}

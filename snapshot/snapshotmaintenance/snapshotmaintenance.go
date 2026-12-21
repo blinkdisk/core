@@ -16,15 +16,23 @@ var ErrReadonly = errors.New("not running maintenance on read-only repository co
 
 // Run runs the complete snapshot and repository maintenance.
 func Run(ctx context.Context, dr repo.DirectRepositoryWriter, mode maintenance.Mode, force bool, safety maintenance.SafetyParameters) error {
+	_, err := RunWithResult(ctx, dr, mode, force, safety)
+	return err
+}
+
+// RunWithResult reports the cycle that actually acquired the local lock and ran.
+// No work being due and a busy lock both return ModeNone.
+func RunWithResult(ctx context.Context, dr repo.DirectRepositoryWriter, mode maintenance.Mode, force bool, safety maintenance.SafetyParameters) (maintenance.Mode, error) {
 	if dr.ClientOptions().ReadOnly {
-		return ErrReadonly
+		return maintenance.ModeNone, ErrReadonly
 	}
 
 	dr.LogManager().Enable()
 
-	//nolint:wrapcheck
-	return maintenance.RunExclusive(ctx, dr, mode, force,
+	ran := maintenance.ModeNone
+	err := maintenance.RunExclusive(ctx, dr, mode, force,
 		func(ctx context.Context, runParams maintenance.RunParameters) error {
+			ran = runParams.Mode
 			// run snapshot GC before full maintenance
 			if runParams.Mode == maintenance.ModeFull {
 				if err := snapshotgc.Run(ctx, dr, true, safety, runParams.MaintenanceStartTime); err != nil {
@@ -35,4 +43,5 @@ func Run(ctx context.Context, dr repo.DirectRepositoryWriter, mode maintenance.M
 			//nolint:wrapcheck
 			return maintenance.Run(ctx, runParams, safety)
 		})
+	return ran, err
 }

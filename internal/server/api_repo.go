@@ -132,6 +132,7 @@ func handleRepoCreate(ctx context.Context, rc requestContext) (any, *apiError) {
 		return nil, repoErrorToAPIError(err)
 	}
 
+	manager := rc.srv.getMaintenance(newRepo)
 	if err := repo.WriteSession(ctx, newRepo, repo.WriteSessionOptions{
 		Purpose: "handleRepoCreate",
 	}, func(ctx context.Context, w repo.RepositoryWriter) error {
@@ -160,11 +161,17 @@ func handleRepoCreate(ctx context.Context, rc requestContext) (any, *apiError) {
 			return errors.Wrap(err, "unable to set maintenance params")
 		}
 
+		if manager != nil {
+			return manager.vault.Initialize(ctx, w)
+		}
 		return nil
 	}); err != nil {
 		return nil, internalServerError(err)
 	}
 
+	if manager != nil && manager.vault != nil {
+		manager.refresh(ctx, true)
+	}
 	return handleRepoStatus(ctx, rc)
 }
 

@@ -16,6 +16,9 @@ import (
 
 var log = logging.Module("blob")
 
+// ErrStorageFull indicates a quota failure which retrying the same write cannot remedy.
+var ErrStorageFull = errors.New("STORAGE_FULL")
+
 // ErrSetTimeUnsupported is returned by implementations of Storage that don't support SetTime.
 var ErrSetTimeUnsupported = errors.New("SetTime is not supported")
 
