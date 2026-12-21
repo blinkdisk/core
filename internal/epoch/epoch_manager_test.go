@@ -736,6 +736,15 @@ func TestNoEpochAdvanceOnIndexRead(t *testing.T) {
 	})
 }
 
+func TestRefreshRejectsIncompleteListings(t *testing.T) {
+	te := newTestEnv(t)
+	te.faultyStorage.AddFault(blobtesting.MethodListBlobs).ErrorInstead(blob.ErrIncompleteListing)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.ErrorIs(t, te.mgr.Refresh(ctx), blob.ErrIncompleteListing)
+	require.NoError(t, te.mgr.Refresh(ctx), "a later request can retry after the storage service is updated")
+}
+
 func TestRefreshRetriesIfTakingTooLong(t *testing.T) {
 	te := newTestEnv(t)
 

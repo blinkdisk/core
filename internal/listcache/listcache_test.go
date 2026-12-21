@@ -84,6 +84,14 @@ func TestListCache(t *testing.T) {
 	require.NoError(t, lc.FlushCaches(ctx))
 	blobtesting.AssertListResultsIDs(ctx, t, lc, "n", "n1", "n3", "n4", "n5", "n6")
 
+	// A forced refresh must both read storage and update the next ordinary read.
+	require.NoError(t, realStorage.PutBlob(ctx, "xe1", gather.FromSlice([]byte{1}), blob.PutOptions{}))
+	blobtesting.AssertListResultsIDs(ctx, t, lc, "xe", "xe1")
+	require.NoError(t, realStorage.PutBlob(ctx, "xe2", gather.FromSlice([]byte{2}), blob.PutOptions{}))
+	blobtesting.AssertListResultsIDs(ctx, t, lc, "xe", "xe1")
+	blobtesting.AssertListResultsIDs(WithForcedRefresh(ctx), t, lc, "xe", "xe1", "xe2")
+	blobtesting.AssertListResultsIDs(ctx, t, lc, "xe", "xe1", "xe2")
+
 	// non-cached results
 	blobtesting.AssertListResultsIDs(ctx, t, lc, "nc")
 	require.NoError(t, realStorage.PutBlob(ctx, "nc1", gather.FromSlice([]byte{1, 2, 3}), blob.PutOptions{}))

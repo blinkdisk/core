@@ -20,6 +20,13 @@ import (
 
 var log = logging.Module("listcache")
 
+type forceRefreshKey struct{}
+
+// WithForcedRefresh makes ListBlobs replace cached lists even before they expire.
+func WithForcedRefresh(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forceRefreshKey{}, true)
+}
+
 type listCacheStorage struct {
 	blob.Storage
 	cacheStorage  blob.Storage
@@ -52,6 +59,10 @@ func (s *listCacheStorage) saveListToCache(ctx context.Context, prefix blob.ID, 
 }
 
 func (s *listCacheStorage) readBlobsFromCache(ctx context.Context, prefix blob.ID) *cachedList {
+	if ctx.Value(forceRefreshKey{}) == true {
+		return nil
+	}
+
 	cl := &cachedList{}
 
 	var data gather.WriteBuffer

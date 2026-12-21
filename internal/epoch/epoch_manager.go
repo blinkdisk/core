@@ -480,12 +480,19 @@ func (e *Manager) refreshLocked(ctx context.Context) error {
 	}
 
 	for err := e.refreshAttemptLocked(ctx); err != nil; err = e.refreshAttemptLocked(ctx) {
+		if errors.Is(err, blob.ErrIncompleteListing) {
+			return err
+		}
 		if ctx.Err() != nil {
 			return errors.Wrap(ctx.Err(), "refreshAttemptLocked")
 		}
 
 		contentlog.Log2(ctx, e.log, "refresh attempt failed", logparam.Error("error", err), logparam.Duration("nextDelayTime", nextDelayTime))
-		time.Sleep(nextDelayTime)
+		select {
+		case <-ctx.Done():
+			return errors.Wrap(ctx.Err(), "refreshAttemptLocked")
+		case <-time.After(nextDelayTime):
+		}
 
 		nextDelayTime = min(time.Duration(float64(nextDelayTime)*maxRefreshAttemptSleepExponent), maxRefreshAttemptSleep)
 	}
