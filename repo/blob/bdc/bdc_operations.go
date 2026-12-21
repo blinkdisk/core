@@ -3,6 +3,7 @@ package bdc
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -23,7 +24,7 @@ func (s *bdcStorage) GetBlob(ctx context.Context, id blob.ID, offset, length int
 		RequestID: generateRequestID(),
 		Type:      msgTypeGetBlob,
 		Key:       string(id),
-		Offset:    offset,
+		Offset:    &offset,
 		Length:    length,
 	}
 
@@ -112,11 +113,12 @@ func (s *bdcStorage) PutBlob(ctx context.Context, id blob.ID, data blob.Bytes, o
 		return errors.Wrap(blob.ErrUnsupportedPutBlobOption, "do-not-recreate")
 	}
 
+	size := int64(data.Length())
 	req := Request{
 		RequestID: generateRequestID(),
 		Type:      msgTypePutBlob,
 		Key:       string(id),
-		Size:      int64(data.Length()),
+		Size:      &size,
 	}
 
 	resp, err := s.sendRequest(ctx, req)
@@ -128,12 +130,17 @@ func (s *bdcStorage) PutBlob(ctx context.Context, id blob.ID, data blob.Bytes, o
 		return errors.Errorf("no upload URL received, got %v", resp)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, "PUT", resp.URL, data.Reader())
+	var body io.Reader = http.NoBody
+	if size > 0 {
+		body = data.Reader()
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, "PUT", resp.URL, body)
 	if err != nil {
 		return errors.Wrap(err, "failed to create HTTP request")
 	}
 
-	httpReq.ContentLength = int64(data.Length())
+	httpReq.ContentLength = size
 
 	httpResp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {
