@@ -28,6 +28,7 @@ const (
 type sourceManagerServerInterface interface {
 	runSnapshotTask(ctx context.Context, src snapshot.SourceInfo, inner func(ctx context.Context, ctrl uitask.Controller, result *notifydata.ManifestWithError) error) error
 	refreshScheduler(reason string)
+	taskManager() *uitask.Manager
 }
 
 // sourceManager manages the state machine of each source
@@ -48,6 +49,13 @@ type sourceManager struct {
 	closed           chan struct{}
 	snapshotRequests chan struct{}
 	wg               sync.WaitGroup
+
+	// +checklocks:sourceMutex
+	name string
+	// +checklocks:sourceMutex
+	emoji string
+	// +checklocks:sourceMutex
+	initialSourceType string
 
 	sourceMutex sync.RWMutex
 	// +checklocks:sourceMutex
@@ -81,11 +89,14 @@ func (s *sourceManager) Status() *serverapi.SourceStatus {
 	defer s.sourceMutex.RUnlock()
 
 	st := &serverapi.SourceStatus{
-		Source:           s.src,
-		Status:           s.state,
-		NextSnapshotTime: s.nextSnapshotTime,
-		SchedulingPolicy: s.pol,
-		LastSnapshot:     s.lastSnapshot,
+		Name:              s.name,
+		Emoji:             s.emoji,
+		InitialSourceType: s.initialSourceType,
+		Source:            s.src,
+		Status:            s.state,
+		NextSnapshotTime:  s.nextSnapshotTime,
+		SchedulingPolicy:  s.pol,
+		LastSnapshot:      s.lastSnapshot,
 	}
 
 	if st.Status == "UPLOADING" {
@@ -94,6 +105,11 @@ func (s *sourceManager) Status() *serverapi.SourceStatus {
 		st.UploadCounters = &c
 
 		st.CurrentTask = s.currentTask
+		if s.currentTask != "" {
+			if taskInfo, ok := s.server.taskManager().GetTask(s.currentTask); ok {
+				st.CurrentTaskStatus = string(taskInfo.Status)
+			}
+		}
 	}
 
 	return st
@@ -448,6 +464,9 @@ func (s *sourceManager) refreshStatus(ctx context.Context) {
 	s.sourceMutex.Lock()
 	defer s.sourceMutex.Unlock()
 
+	s.name = pol.Name
+	s.emoji = pol.Emoji
+	s.initialSourceType = pol.InitialSourceType
 	s.pol = pol.SchedulingPolicy
 	s.manifestsSinceLastCompleteSnapshot = nil
 	s.lastCompleteSnapshot = nil

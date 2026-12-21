@@ -20,6 +20,9 @@ var omittedDefinitionFields = map[string]bool{
 	"SchedulingPolicyDefinition.NoParentTimesOfDay":     true, // special
 	"CompressionPolicyDefinition.NoParentOnlyCompress":  true,
 	"CompressionPolicyDefinition.NoParentNeverCompress": true,
+	"Definition.Name":                                   true,
+	"Definition.Emoji":                                  true,
+	"Definition.InitialSourceType":                      true,
 }
 
 func TestPolicyDefinition(t *testing.T) {
@@ -339,6 +342,27 @@ func TestPolicyMergeTimesOfDayIncludingParents(t *testing.T) {
 
 	want = policy.Policy{}
 	want.SchedulingPolicy.TimesOfDay = []policy.TimeOfDay{tod0, tod2, tod4}
+
+	require.Equal(t, want.String(), result.String())
+}
+
+func TestPolicyMergeManual(t *testing.T) {
+	p0 := &policy.Policy{
+		SchedulingPolicy: policy.SchedulingPolicy{
+			Manual: policy.NewOptionalBool(true),
+		},
+	}
+
+	p1 := &policy.Policy{
+		SchedulingPolicy: policy.SchedulingPolicy{
+			Manual: policy.NewOptionalBool(false),
+		},
+	}
+
+	result, _ := policy.MergePolicies([]*policy.Policy{p1, p0}, p0.Target())
+
+	want := *policy.DefaultPolicy
+	want.SchedulingPolicy.Manual = policy.NewOptionalBool(false)
 
 	require.Equal(t, want.String(), result.String())
 }
