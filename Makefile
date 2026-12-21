@@ -8,7 +8,7 @@ REPEAT_TEST=1
 # get a list all go files
 rwildcard=$(foreach d,$(wildcard $1*),$(call rwildcard,$d/,$2) $(filter $(subst *,%,$2),$d))
 go_source_dirs=cli fs internal repo snapshot
-all_go_sources=$(foreach d,$(go_source_dirs),$(call rwildcard,$d/,*.go)) $(wildcard *.go)
+all_go_sources=$(foreach d,$(go_source_dirs),$(call rwildcard,$d/,*.go)) $(wildcard *.go) go.mod go.sum internal/server/index.html
 
 all:
 	$(MAKE) test
@@ -17,7 +17,7 @@ all:
 include tools/tools.mk
 
 KOPIA_BUILD_TAGS=
-KOPIA_BUILD_FLAGS=-trimpath -ldflags "-s -w -X github.com/kopia/kopia/repo.BuildVersion=$(KOPIA_VERSION_NO_PREFIX) -X github.com/kopia/kopia/repo.BuildInfo=$(shell git rev-parse HEAD) -X github.com/kopia/kopia/repo.BuildGitHubRepo=$(GITHUB_REPOSITORY)"
+KOPIA_BUILD_FLAGS=-buildvcs=false -trimpath -ldflags "-s -w -X github.com/kopia/kopia/repo.BuildVersion=$(KOPIA_VERSION_NO_PREFIX) -X github.com/kopia/kopia/repo.BuildInfo=$(shell git rev-parse HEAD) -X github.com/kopia/kopia/repo.BuildGitHubRepo=$(GITHUB_REPOSITORY)"
 
 kopia_ui_embedded_exe=dist/kopia_$(GOOS)_$(GOARCH)/kopia$(exe_suffix)
 
@@ -55,7 +55,7 @@ endif
 -include ./Makefile.local.mk
 
 install:
-	go install $(KOPIA_BUILD_FLAGS) -tags "$(KOPIA_BUILD_TAGS)" github.com/kopia/kopia
+	go build -o "$(or $(shell go env GOBIN),$(shell go env GOPATH)/bin)/core$(exe_suffix)" $(KOPIA_BUILD_FLAGS) -tags "$(KOPIA_BUILD_TAGS)" github.com/kopia/kopia
 
 install-noui: KOPIA_BUILD_TAGS=nohtmlui
 install-noui: install
@@ -114,7 +114,7 @@ ifeq ($(GOARCH),amd64)
 	$(MAKE) -C app deps
 endif
 
-ci-setup: go-modules all-tools app-node-modules
+ci-setup: go-modules
 ifeq ($(CI),true)
 	-git checkout go.mod go.sum
 endif
@@ -182,59 +182,30 @@ endif
 	tools/make-tgz.sh dist kopia-$(KOPIA_VERSION_NO_PREFIX)-macOS-arm64 dist/kopia_darwin_arm64/kopia
 	tools/make-tgz.sh dist kopia-$(KOPIA_VERSION_NO_PREFIX)-macOS-universal dist/kopia_darwin_universal/kopia
 
-# on Windows build and sign AMD64 and *.zip file
+# on Windows build and sign AMD64
 dist/kopia_windows_amd64/kopia.exe: $(all_go_sources)
 	GOOS=windows GOARCH=amd64 go build $(KOPIA_BUILD_FLAGS) -o dist/kopia_windows_amd64/kopia.exe -tags "$(KOPIA_BUILD_TAGS)" github.com/kopia/kopia
 ifneq ($(WINDOWS_SIGN_TOOL),)
 	tools/.tools/signtool.exe sign //sha1 $(WINDOWS_CERT_SHA1) //fd sha256 //tr "http://timestamp.digicert.com" //v dist/kopia_windows_amd64/kopia.exe
 endif
-	mkdir -p dist/kopia-$(KOPIA_VERSION_NO_PREFIX)-windows-x64
-	cp dist/kopia_windows_amd64/kopia.exe LICENSE README.md dist/kopia-$(KOPIA_VERSION_NO_PREFIX)-windows-x64
-	(cd dist && zip -r kopia-$(KOPIA_VERSION_NO_PREFIX)-windows-x64.zip kopia-$(KOPIA_VERSION_NO_PREFIX)-windows-x64)
-	rm -rf dist/kopia-$(KOPIA_VERSION_NO_PREFIX)-windows-x64
 
-# On Linux use use goreleaser which will build Kopia for all supported Linux architectures
-# and creates .tar.gz, rpm and deb packages.
-dist/kopia_linux_x64/kopia dist/kopia_linux_arm64/kopia dist/kopia_linux_armv7l/kopia: $(all_go_sources)
-ifeq ($(GOARCH),amd64)
-	$(MAKE) goreleaser
-	rm -f dist/kopia_linux_x64
-	ln -sf kopia_linux_amd64 dist/kopia_linux_x64
-	rm -f dist/kopia_linux_armv7l
-	ln -sf kopia_linux_arm_6 dist/kopia_linux_armv7l
-else
-	go build $(KOPIA_BUILD_FLAGS) -o $(kopia_ui_embedded_exe) -tags "$(KOPIA_BUILD_TAGS)" github.com/kopia/kopia
-endif
+# Electron Builder reads one directory per Linux architecture.
+dist/kopia_linux_x64/kopia: $(all_go_sources)
+	CGO_ENABLED=0 GOARCH=amd64 go build $(KOPIA_BUILD_FLAGS) -o $@ -tags "$(KOPIA_BUILD_TAGS)" .
+
+dist/kopia_linux_arm64/kopia: $(all_go_sources)
+	CGO_ENABLED=0 GOARCH=arm64 go build $(KOPIA_BUILD_FLAGS) -o $@ -tags "$(KOPIA_BUILD_TAGS)" .
+
+dist/kopia_linux_armv7l/kopia: $(all_go_sources)
+	CGO_ENABLED=0 GOARCH=arm GOARM=6 go build $(KOPIA_BUILD_FLAGS) -o $@ -tags "$(KOPIA_BUILD_TAGS)" .
 
 # builds kopia CLI binary that will be later used as a server for kopia-ui.
 kopia: $(kopia_ui_embedded_exe)
 
-ci-build:
-# install Apple API key needed to notarize Apple binaries
-ifeq ($(GOOS),darwin)
-ifneq ($(APPLE_API_KEY_BASE64),)
-ifneq ($(APPLE_API_KEY),)
-	@ echo "$(APPLE_API_KEY_BASE64)" | base64 -d > "$(APPLE_API_KEY)"
-endif
-endif
-endif
-	$(MAKE) kopia
-ifneq ($(GOOS)/$(GOARCH),linux/arm64)
-	$(retry) $(MAKE) kopia-ui
-	$(retry) $(MAKE) kopia-ui-test
-endif
+ci-build: kopia
 ifeq ($(GOOS)/$(GOARCH),linux/amd64)
-	$(MAKE) generate-change-log
-	$(MAKE) download-rclone
+ci-build: dist/kopia_linux_arm64/kopia dist/kopia_linux_armv7l/kopia
 endif
-
-# remove API key
-ifeq ($(GOOS),darwin)
-ifneq ($(APPLE_API_KEY),)
-	@ rm -f "$(APPLE_API_KEY)"
-endif
-endif
-
 
 download-rclone:
 	go run ./tools/gettool --tool rclone:$(RCLONE_VERSION) --output-dir dist/kopia_linux_amd64/ --goos=linux --goarch=amd64

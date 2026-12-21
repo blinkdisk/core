@@ -1,4 +1,4 @@
-//go:build nohtmlui
+//go:build !htmlui || nohtmlui
 
 package server
 
