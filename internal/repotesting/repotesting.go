@@ -217,7 +217,7 @@ func (e *Environment) MustConnectOpenAnother(tb testing.TB, openOpts ...func(*re
 	err := repo.Connect(ctx, config, e.st, e.Password, connOpts)
 	require.NoError(tb, err, "can't connect")
 
-	rep, err := repo.Open(ctx, e.ConfigFile(), e.Password, repoOptions(openOpts))
+	rep, err := repo.Open(ctx, config, e.Password, repoOptions(openOpts))
 	require.NoError(tb, err, "can't open")
 
 	return rep
