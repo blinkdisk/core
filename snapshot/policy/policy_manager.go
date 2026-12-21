@@ -62,18 +62,9 @@ func GetEffectivePolicyWithOverride(ctx context.Context, rep repo.Repository, si
 
 // GetPolicyHierarchy returns the set of parent policies that apply to the path in most-specific-to-most-general order.
 func GetPolicyHierarchy(ctx context.Context, rep repo.Repository, si snapshot.SourceInfo, optionalPolicyOverride *Policy) ([]*Policy, error) {
-	var md []*manifest.EntryMetadata
-
-	// Find policies applying to paths all the way up to the root.
-	for tmp := si; si.Path != ""; {
-		manifests, err := rep.FindManifests(ctx, LabelsForSource(tmp))
-		if err != nil {
-			return nil, errors.Wrapf(err, "unable to find manifest for source %v", tmp)
-		}
-
-		if si != tmp || optionalPolicyOverride == nil {
-			md = append(md, manifests...)
-		}
+	var targets []snapshot.SourceInfo
+	for tmp := si; tmp.Path != ""; {
+		targets = append(targets, tmp)
 
 		parentPath := getParentPathOSIndependent(tmp.Path)
 		if parentPath == tmp.Path {
@@ -83,41 +74,31 @@ func GetPolicyHierarchy(ctx context.Context, rep repo.Repository, si snapshot.So
 		tmp.Path = parentPath
 	}
 
-	// Try user@host policy
-	userHostManifests, err := rep.FindManifests(ctx, LabelsForSource(snapshot.SourceInfo{Host: si.Host, UserName: si.UserName}))
-	if err != nil {
-		return nil, errors.Wrap(err, "unable to find user@host manifest")
+	// Each level must occur once, even when resolving the host or vault
+	// itself. A duplicate would reapply a hold removed by an override.
+	if si.UserName != "" {
+		targets = append(targets, snapshot.SourceInfo{Host: si.Host, UserName: si.UserName})
 	}
-
-	md = append(md, userHostManifests...)
-
-	// Try host-level policy.
-	hostManifests, err := rep.FindManifests(ctx, LabelsForSource(snapshot.SourceInfo{Host: si.Host}))
-	if err != nil {
-		return nil, errors.Wrap(err, "unable to find host-level manifest")
+	if si.Host != "" {
+		targets = append(targets, snapshot.SourceInfo{Host: si.Host})
 	}
-
-	md = append(md, hostManifests...)
-
-	// Global policy.
-	globalManifests, err := rep.FindManifests(ctx, LabelsForSource(GlobalPolicySourceInfo))
-	if err != nil {
-		return nil, errors.Wrap(err, "unable to find global manifest")
-	}
-
-	md = append(md, globalManifests...)
+	targets = append(targets, GlobalPolicySourceInfo)
 
 	var policies []*Policy
+	for _, target := range targets {
+		if target == si && optionalPolicyOverride != nil {
+			optionalPolicyOverride.Labels = LabelsForSource(si)
+			policies = append(policies, optionalPolicyOverride)
 
-	if optionalPolicyOverride != nil {
-		optionalPolicyOverride.Labels = LabelsForSource(si)
-		policies = append(policies, optionalPolicyOverride)
-	}
+			continue
+		}
 
-	for _, em := range md {
-		p := &Policy{}
-		if err := loadPolicyFromManifest(ctx, rep, em.ID, p); err != nil {
-			return nil, errors.Wrapf(err, "got unexpected error when loading policy item %v", em.ID)
+		p, err := GetDefinedPolicy(ctx, rep, target)
+		if errors.Is(err, ErrPolicyNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, errors.Wrapf(err, "unable to load policy for source %v", target)
 		}
 
 		policies = append(policies, p)
@@ -142,16 +123,28 @@ func GetDefinedPolicy(ctx context.Context, rep repo.Repository, si snapshot.Sour
 		return nil, ErrPolicyNotFound
 	}
 
-	// arbitrarily pick first pick ID to return in case there's more than one
-	// this is possible when two repository clients independently create manifests at approximately the same time
-	// so it should not really matter which one we pick.
-	// see https://github.com/kopia/kopia/issues/391
+	// Concurrent writers can leave multiple live manifests for one target.
+	// Keep the newest settings, but honor any outstanding pause until an
+	// explicit resume replaces all conflicting versions.
 	manifestID := manifest.PickLatestID(md)
 
 	p := &Policy{}
 
 	if err := loadPolicyFromManifest(ctx, rep, manifestID, p); err != nil {
 		return nil, err
+	}
+
+	for _, entry := range md {
+		if p.Paused || entry.ID == manifestID {
+			continue
+		}
+
+		var other Policy
+		if err := loadPolicyFromManifest(ctx, rep, entry.ID, &other); err != nil {
+			return nil, err
+		}
+
+		p.Paused = other.Paused
 	}
 
 	return p, nil

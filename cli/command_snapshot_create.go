@@ -25,6 +25,8 @@ const (
 	timeFormat                   = "2006-01-02 15:04:05 MST"
 )
 
+var errSourcePaused = errors.New("backups are paused for this source")
+
 type commandSnapshotCreate struct {
 	snapshotCreateSources                 []string
 	snapshotCreateAll                     bool
@@ -132,6 +134,7 @@ func (c *commandSnapshotCreate) run(ctx context.Context, rep repo.RepositoryWrit
 	}
 
 	var st notifydata.MultiSnapshotStatus
+	var skippedPaused bool
 
 	for _, snapshotDir := range sources {
 		if u.IsCanceled() {
@@ -142,14 +145,21 @@ func (c *commandSnapshotCreate) run(ctx context.Context, rep repo.RepositoryWrit
 		fsEntry, sourceInfo, setManual, err := c.getContentToSnapshot(ctx, snapshotDir, rep)
 		if err != nil {
 			finalErrors = append(finalErrors, fmt.Sprintf("failed to prepare source: %s", err))
+			continue
 		}
 
 		if err := c.snapshotSingleSource(ctx, fsEntry, setManual, rep, u, sourceInfo, tags, &st); err != nil {
+			if errors.Is(err, errSourcePaused) {
+				skippedPaused = true
+				log(ctx).Infof("Skipping paused source %v", sourceInfo)
+				continue
+			}
+
 			finalErrors = append(finalErrors, err.Error())
 		}
 	}
 
-	if c.sendSnapshotReport {
+	if c.sendSnapshotReport && len(st.Snapshots) > 0 {
 		notification.Send(ctx, rep, "snapshot-report", st, c.reportSeverity(st), c.svc.notificationTemplateOptions())
 	}
 
@@ -163,6 +173,10 @@ func (c *commandSnapshotCreate) run(ctx context.Context, rep repo.RepositoryWrit
 	}
 
 	if len(finalErrors) == 0 {
+		if skippedPaused && len(st.Snapshots) == 0 {
+			return errSourcePaused
+		}
+
 		return nil
 	}
 
@@ -291,19 +305,43 @@ func (c *commandSnapshotCreate) snapshotSingleSource(
 	tags map[string]string,
 	st *notifydata.MultiSnapshotStatus,
 ) (finalErr error) {
-	log(ctx).Infof("Snapshotting %v ...", sourceInfo)
+	// Explicit paths bypass the server's source discovery. Keep a pending
+	// draft from acquiring history before its exclusions are confirmed.
+	if !c.snapshotCreateAll || c.sourceOverride != "" {
+		pending, err := policy.IsDraftOnly(ctx, rep, sourceInfo)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return errors.New("finish or discard the draft in BlinkDisk before backing up this source")
+		}
+	}
 
 	var mwe notifydata.ManifestWithError
 
 	mwe.Manifest.Source = sourceInfo
 
-	st.Snapshots = append(st.Snapshots, &mwe)
-
 	defer func() {
+		if errors.Is(finalErr, errSourcePaused) {
+			return
+		}
+
 		if finalErr != nil {
 			mwe.Error = finalErr.Error()
 		}
+		st.Snapshots = append(st.Snapshots, &mwe)
 	}()
+
+	policyTree, finalErr := policy.TreeForSource(ctx, rep, sourceInfo)
+	if finalErr != nil {
+		return errors.Wrap(finalErr, "unable to get policy tree")
+	}
+
+	if policyTree.EffectivePolicy().Paused {
+		return errSourcePaused
+	}
+
+	log(ctx).Infof("Snapshotting %v ...", sourceInfo)
 
 	var previous []*snapshot.Manifest
 
@@ -314,11 +352,6 @@ func (c *commandSnapshotCreate) snapshotSingleSource(
 
 	if len(previous) > 0 {
 		mwe.Previous = previous[0]
-	}
-
-	policyTree, finalErr := policy.TreeForSource(ctx, rep, sourceInfo)
-	if finalErr != nil {
-		return errors.Wrap(finalErr, "unable to get policy tree")
 	}
 
 	manifest, finalErr := u.Upload(ctx, fsEntry, policyTree, sourceInfo, previous...)
@@ -452,7 +485,7 @@ func shouldSnapshotSource(ctx context.Context, src snapshot.SourceInfo, rep repo
 
 	return src.Host == rep.ClientOptions().Hostname &&
 		src.UserName == rep.ClientOptions().Username &&
-		!policy.IsManualSnapshot(policyTree), nil
+		!policy.IsManualSnapshot(policyTree) && !policyTree.EffectivePolicy().Paused, nil
 }
 
 // the setManual return value is true when a snapshot is manually created, such
