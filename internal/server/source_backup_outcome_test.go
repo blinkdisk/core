@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,6 +15,40 @@ import (
 	"github.com/kopia/kopia/internal/uitask"
 	"github.com/kopia/kopia/snapshot"
 )
+
+func TestSourceBackupOutcomeEvents(t *testing.T) {
+	ctx := context.Background()
+	src := snapshot.SourceInfo{Host: "private-host", UserName: "private-user", Path: "/private/photos"}
+	config := filepath.Join(t.TempDir(), "private.config")
+	store := newSourceBackupOutcomeStore(config, []byte("vault"), src)
+	var events bytes.Buffer
+	store.events = &events
+	m := &sourceManager{src: src, outcomeStore: store}
+	now := clock.Now().UTC()
+	task := uitask.Info{StartTime: now, EndTime: &now, Status: uitask.StatusFailed, ErrorMessage: "private file error"}
+	m.recordBackupOutcome(ctx, task, &snapshot.Manifest{})
+	for _, status := range []uitask.Status{uitask.StatusCanceled, uitask.StatusRunning, uitask.StatusCanceling, uitask.StatusSuccess} {
+		task.Status = status
+		m.recordBackupOutcome(ctx, task, &snapshot.Manifest{})
+	}
+	m.recordBackupOutcome(ctx, task, &snapshot.Manifest{RootEntry: &snapshot.DirEntry{}, IncompleteReason: "canceled"})
+	m.recordBackupOutcome(ctx, task, &snapshot.Manifest{RootEntry: &snapshot.DirEntry{}, Stats: snapshot.Stats{ErrorCount: 1}})
+	m.recordBackupOutcome(ctx, task, &snapshot.Manifest{RootEntry: &snapshot.DirEntry{}})
+	m.removeBackupOutcome(ctx)
+
+	lines := strings.Split(strings.TrimSpace(events.String()), "\n")
+	require.Len(t, lines, 4)
+	for i, status := range []string{"FAILED", "PARTIAL", "SUCCESS", "REMOVED"} {
+		require.Regexp(t, "^BDC BACKUP EVENT: [a-f0-9]{64} "+status+" [a-f0-9-]{36}$", lines[i])
+		require.Equal(t, strings.Fields(lines[0])[3], strings.Fields(lines[i])[3])
+	}
+
+	var other bytes.Buffer
+	m.outcomeStore = newSourceBackupOutcomeStore(config, []byte("vault2"), src)
+	m.outcomeStore.events = &other
+	m.recordBackupOutcome(ctx, task, &snapshot.Manifest{RootEntry: &snapshot.DirEntry{}})
+	require.NotEqual(t, strings.Fields(lines[0])[3], strings.Fields(other.String())[3])
+}
 
 func TestSourceBackupOutcomePersistence(t *testing.T) {
 	config := filepath.Join(t.TempDir(), "repository.config")

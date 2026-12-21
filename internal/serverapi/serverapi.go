@@ -47,7 +47,8 @@ type SourcesResponse struct {
 	// if set to true, current repository supports accessing data for other users.
 	MultiUser bool `json:"multiUser"`
 
-	Sources []*SourceStatus `json:"sources"`
+	Sources []*SourceStatus       `json:"sources"`
+	Drafts  []snapshot.SourceInfo `json:"drafts,omitempty"`
 }
 
 // SourceBackupOutcome is the latest completed backup result, retained across server restarts.
@@ -67,6 +68,7 @@ type SourceStatus struct {
 	InitialSourceType string                  `json:"initialSourceType,omitempty"`
 	Source            snapshot.SourceInfo     `json:"source"`
 	Status            string                  `json:"status"`
+	PolicyPaused      bool                    `json:"policyPaused,omitempty"`
 	SchedulingPolicy  policy.SchedulingPolicy `json:"schedule"`
 	LastSnapshot      *snapshot.Manifest      `json:"lastSnapshot,omitempty"`
 	LastSnapshotTask  *uitask.Info            `json:"lastSnapshotTask,omitempty"`
@@ -82,6 +84,7 @@ type PolicyListEntry struct {
 	ID     string              `json:"id"`
 	Target snapshot.SourceInfo `json:"target"`
 	Policy *policy.Policy      `json:"policy"`
+	Draft  bool                `json:"draft,omitempty"`
 }
 
 // PoliciesResponse is the response of 'policies' HTTP API command.
@@ -109,6 +112,8 @@ const (
 	ErrorPathNotFound       APIErrorCode = "PATH_NOT_FOUND"
 	ErrorStorageConnection  APIErrorCode = "STORAGE_CONNECTION"
 	ErrorAccessDenied       APIErrorCode = "ACCESS_DENIED"
+	ErrorBackupsPaused      APIErrorCode = "BACKUPS_PAUSED"
+	ErrorDraftConflict      APIErrorCode = "DRAFT_CONFLICT"
 )
 
 // ErrorResponse represents error response.

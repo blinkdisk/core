@@ -76,7 +76,8 @@ type Server struct {
 	// +checklocks:initTaskMutex
 	initRepositoryTaskID string // non-empty - repository is currently being opened.
 
-	serverMutex sync.RWMutex
+	serverMutex      sync.RWMutex
+	policyWriteMutex sync.Mutex
 
 	parallelSnapshotsMutex sync.Mutex
 
@@ -97,6 +98,10 @@ type Server struct {
 	maint *srvMaintenance
 	// +checklocks:serverMutex
 	sourceManagers map[snapshot.SourceInfo]*sourceManager
+	// +checklocks:serverMutex
+	backupPause string
+	// +checklocks:serverMutex
+	backupPauseSequence uint64
 	// +checklocks:serverMutex
 	mounts map[object.ID]mount.Controller
 
@@ -121,18 +126,22 @@ type Server struct {
 func (s *Server) SetupHTMLUIAPIHandlers(m *mux.Router) {
 	// sources
 	m.HandleFunc("/api/v1/sources", s.handleUI(handleSourcesList)).Methods(http.MethodGet)
-	m.HandleFunc("/api/v1/sources", s.handleUI(handleSourcesCreate)).Methods(http.MethodPost)
+	m.HandleFunc("/api/v1/sources", s.handlePolicyWrite(handleSourcesCreate)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/sources/upload", s.handleUI(handleUpload)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/sources/cancel", s.handleUI(handleCancel)).Methods(http.MethodPost)
 
 	// snapshots
 	m.HandleFunc("/api/v1/snapshots", s.handleUI(handleListSnapshots)).Methods(http.MethodGet)
-	m.HandleFunc("/api/v1/snapshots/delete", s.handleUI(handleDeleteSnapshots)).Methods(http.MethodPost)
+	m.HandleFunc("/api/v1/snapshots/delete", s.handlePolicyWrite(handleDeleteSnapshots)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/snapshots/edit", s.handleUI(handleEditSnapshots)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/snapshots/move", s.handleUI(handleMoveSnapshots)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/policy", s.handleUI(handlePolicyGet)).Methods(http.MethodGet)
-	m.HandleFunc("/api/v1/policy", s.handleUI(handlePolicyPut)).Methods(http.MethodPut)
-	m.HandleFunc("/api/v1/policy", s.handleUI(handlePolicyDelete)).Methods(http.MethodDelete)
+	m.HandleFunc("/api/v1/policy", s.handlePolicyWrite(handlePolicyPut)).Methods(http.MethodPut)
+	m.HandleFunc("/api/v1/policy", s.handlePolicyWrite(handlePolicyDelete)).Methods(http.MethodDelete)
+	m.HandleFunc("/api/v1/policy/draft", s.handleUI(handleDraftGet)).Methods(http.MethodGet)
+	m.HandleFunc("/api/v1/policy/draft", s.handlePolicyWrite(handleDraftWrite)).Methods(http.MethodPost, http.MethodPut, http.MethodDelete)
+	m.HandleFunc("/api/v1/policy/draft/activate", s.handlePolicyWrite(handleDraftActivate)).Methods(http.MethodPost)
+	m.HandleFunc("/api/v1/policy/pause", s.handlePolicyWrite(handlePolicyPause)).Methods(http.MethodPut)
 	m.HandleFunc("/api/v1/policy/resolve", s.handleUI(handlePolicyResolve)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/policies", s.handleUI(handlePolicyList)).Methods(http.MethodGet)
 	m.HandleFunc("/api/v1/refresh", s.handleUI(handleRefresh)).Methods(http.MethodPost)
@@ -187,6 +196,7 @@ func (s *Server) SetupControlAPIHandlers(m *mux.Router) {
 	m.HandleFunc("/api/v1/control/cancel-snapshot", s.handleServerControlAPI(handleCancel)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/control/pause-source", s.handleServerControlAPI(handlePause)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/control/resume-source", s.handleServerControlAPI(handleResume)).Methods(http.MethodPost)
+	m.HandleFunc("/api/v1/control/backup-pause", s.handleServerControlAPIPossiblyNotConnected(handleBackupPause)).Methods(http.MethodPost)
 	m.HandleFunc("/api/v1/control/throttle", s.handleServerControlAPI(handleRepoGetThrottle)).Methods(http.MethodGet)
 	m.HandleFunc("/api/v1/control/throttle", s.handleServerControlAPI(handleRepoSetThrottle)).Methods(http.MethodPut)
 }
@@ -358,6 +368,17 @@ func (s *Server) handleUIPossiblyNotConnected(f apiRequestFunc) http.HandlerFunc
 	return s.handleRequestPossiblyNotConnected(requireUIUser, csrfTokenRequired, f)
 }
 
+// A settings save and a pause both replace the same policy manifest. Serialize
+// their read-modify-write cycles with source creation and removal.
+func (s *Server) handlePolicyWrite(f apiRequestFunc) http.HandlerFunc {
+	return s.handleUI(func(ctx context.Context, rc requestContext) (any, *apiError) {
+		s.policyWriteMutex.Lock()
+		defer s.policyWriteMutex.Unlock()
+
+		return f(ctx, rc)
+	})
+}
+
 func (s *Server) handleRequestPossiblyNotConnected(isAuthorized isAuthorizedFunc, checkCSRFToken csrfTokenOption, f apiRequestFunc) http.HandlerFunc {
 	return s.requireAuth(checkCSRFToken, func(ctx context.Context, rc requestContext) {
 		// we must pre-read request body before acquiring the lock as it sometimes leads to deadlock
@@ -434,14 +455,16 @@ func (s *Server) refreshAsync() {
 
 // Refresh refreshes the state of the server in response to external signal (e.g. SIGHUP).
 func (s *Server) Refresh() {
+	if err := s.refreshRepository(); err != nil {
+		userLog(s.rootctx).Warnw("refresh error", "err", err)
+	}
+}
+
+func (s *Server) refreshRepository() error {
 	s.serverMutex.Lock()
 	defer s.serverMutex.Unlock()
 
-	ctx := s.rootctx
-
-	if err := s.refreshLocked(ctx); err != nil {
-		userLog(s.rootctx).Warnw("refresh error", "err", err)
-	}
+	return s.refreshLocked(s.rootctx)
 }
 
 // +checklocks:s.serverMutex
@@ -553,10 +576,12 @@ func (s *Server) endUpload(ctx context.Context, src snapshot.SourceInfo, mwe *no
 
 	s.currentParallelSnapshots--
 
-	s.pendingMultiSnapshotStatus.Snapshots = append(s.pendingMultiSnapshotStatus.Snapshots, mwe)
+	if mwe != nil {
+		s.pendingMultiSnapshotStatus.Snapshots = append(s.pendingMultiSnapshotStatus.Snapshots, mwe)
+	}
 
 	// send a single snapshot report when last parallel snapshot completes.
-	if s.currentParallelSnapshots == 0 {
+	if s.currentParallelSnapshots == 0 && len(s.pendingMultiSnapshotStatus.Snapshots) > 0 {
 		go s.sendSnapshotReport(s.pendingMultiSnapshotStatus)
 
 		s.pendingMultiSnapshotStatus.Snapshots = nil
@@ -697,12 +722,17 @@ func (s *Server) syncSourcesLocked(ctx context.Context) error {
 		s.setMaxParallelSnapshotsLocked(userhostPol.UploadPolicy.MaxParallelSnapshots.OrDefault(1))
 
 		for _, ss := range snapshotSources {
-			sources[ss] = true
+			// Old versions sometimes created snapshots under a draft identity.
+			// Leave those snapshots restorable without scheduling that identity.
+			if !policy.IsLegacyDraft(s.rep, ss) {
+				sources[ss] = true
+			}
 		}
 
 		for _, pol := range policies {
-			if pol.Target().Path != "" && pol.Target().Host != "" && pol.Target().UserName != "" {
-				sources[pol.Target()] = true
+			src := pol.Target()
+			if src.Path != "" && src.Host != "" && src.UserName != "" && !policy.IsLegacyDraft(s.rep, src) {
+				sources[src] = true
 			}
 		}
 	}
@@ -733,6 +763,7 @@ func (s *Server) syncSourcesLocked(ctx context.Context) error {
 	for src, sm := range oldSourceManagers {
 		sm.waitUntilStopped()
 		sm.removeBackupOutcome(ctx)
+		sm.clearResumeMarker(ctx)
 		delete(s.sourceManagers, src)
 	}
 
@@ -858,9 +889,11 @@ type Options struct {
 	PersistentLogs           bool
 	UITitlePrefix            string
 	DebugScheduler           bool
+	BackupPause              string
 	MinMaintenanceInterval   time.Duration
 	EnableErrorNotifications bool
 	NotifyTemplateOptions    notifytemplate.Options
+	BackupEventWriter        io.Writer
 }
 
 // InitRepositoryFunc is a function that attempts to connect to/open repository.
@@ -981,15 +1014,25 @@ func (s *Server) runSnapshotTask(ctx context.Context, src snapshot.SourceInfo, i
 
 	result.Manifest.Source = src
 
-	defer s.endUpload(ctx, src, &result)
+	report := &result
+	defer func() { s.endUpload(ctx, src, report) }()
 
 	err := errors.Wrap(s.taskmgr.Run(
 		ctx,
 		"Snapshot",
 		fmt.Sprintf("%v at %v", src, clock.Now().Format(time.RFC3339)),
 		func(ctx context.Context, ctrl uitask.Controller) error {
-			return inner(ctx, ctrl, &result)
+			err := inner(ctx, ctrl, &result)
+			if errors.Is(err, errBackupDeferred) {
+				report = nil
+				s.taskmgr.CancelTask(ctrl.CurrentTaskID())
+				return nil
+			}
+			return err
 		}), "snapshot task")
+	if report == nil {
+		return errBackupDeferred
+	}
 	if err != nil {
 		result.Error = err.Error()
 	}
@@ -1022,6 +1065,8 @@ func (s *Server) getOrCreateSourceManager(ctx context.Context, src snapshot.Sour
 		s.sourceManagers[src] = sm
 
 		sm.start(ctx, s.isLocal(src))
+	} else {
+		s.sourceManagers[src].refreshStatus(ctx)
 	}
 
 	return s.sourceManagers[src]
@@ -1040,6 +1085,7 @@ func (s *Server) deleteSourceManager(ctx context.Context, src snapshot.SourceInf
 	sm.stop(ctx)
 	sm.waitUntilStopped()
 	sm.removeBackupOutcome(ctx)
+	sm.clearResumeMarker(ctx)
 
 	return true
 }
@@ -1081,6 +1127,10 @@ func (s *Server) getSchedulerItems(ctx context.Context, now time.Time) []schedul
 	}
 
 	// add next snapshot time for all local sources
+	if s.backupPause != pauseOff {
+		return result
+	}
+
 	for _, sm := range s.sourceManagers {
 		if !s.isLocal(sm.src) {
 			continue
@@ -1089,7 +1139,7 @@ func (s *Server) getSchedulerItems(ctx context.Context, now time.Time) []schedul
 		if nst, ok := sm.getNextSnapshotTime(); ok {
 			result = append(result, scheduler.Item{
 				Description: fmt.Sprintf("snapshot %q", sm.src.Path),
-				Trigger:     sm.scheduleSnapshotNow,
+				Trigger:     sm.scheduleAutomaticSnapshot,
 				NextTime:    nst,
 			})
 		} else {
@@ -1118,6 +1168,14 @@ func New(ctx context.Context, options *Options) (*Server, error) {
 		return nil, errors.New("missing password persistence")
 	}
 
+	mode := options.BackupPause
+	if mode == "" {
+		mode = pauseOff
+	}
+	if !validBackupPause(mode) {
+		return nil, errors.New("invalid backup pause mode")
+	}
+
 	if options.AuthCookieSigningKey == "" {
 		// generate random signing key
 		options.AuthCookieSigningKey = uuid.New().String()
@@ -1127,6 +1185,7 @@ func New(ctx context.Context, options *Options) (*Server, error) {
 		rootctx:              ctx,
 		options:              *options,
 		sourceManagers:       map[snapshot.SourceInfo]*sourceManager{},
+		backupPause:          mode,
 		maxParallelSnapshots: 1,
 		grpcServerState:      makeGRPCServerState(options.MaxConcurrency),
 		authenticator:        options.Authenticator,

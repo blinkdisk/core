@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -21,6 +23,20 @@ import (
 
 type sourceBackupOutcomeStore struct {
 	filename string
+	events   io.Writer
+}
+
+// Only send the local desktop app an opaque per-vault source key and a run ID.
+// The outcome itself may contain paths, file names and private error messages.
+func (s sourceBackupOutcomeStore) notify(ctx context.Context, status, id string) {
+	if s.events == nil || s.filename == "" {
+		return
+	}
+
+	key := sha256.Sum256([]byte(s.filename))
+	if _, err := fmt.Fprintf(s.events, "BDC BACKUP EVENT: %x %s %s\n", key, status, id); err != nil {
+		userLog(ctx).Warn("Could not send a backup event to BlinkDisk")
+	}
 }
 
 func newSourceBackupOutcomeStore(configFile string, repositoryID []byte, src snapshot.SourceInfo) sourceBackupOutcomeStore {
@@ -125,10 +141,12 @@ func (s *sourceManager) recordBackupOutcome(ctx context.Context, task uitask.Inf
 	if err := s.outcomeStore.save(outcome); err != nil {
 		userLog(ctx).Errorf("unable to persist backup outcome for %v: %v", s.src, err)
 	}
+	s.outcomeStore.notify(ctx, outcome.Status, outcome.ID)
 }
 
 func (s *sourceManager) removeBackupOutcome(ctx context.Context) {
 	if err := s.outcomeStore.remove(); err != nil {
 		userLog(ctx).Errorf("unable to remove backup outcome for %v: %v", s.src, err)
 	}
+	s.outcomeStore.notify(ctx, "REMOVED", uuid.NewString())
 }

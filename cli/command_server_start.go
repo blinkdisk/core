@@ -171,6 +171,7 @@ func (c *commandServerStart) serverStartOptions(ctx context.Context) (*server.Op
 		PersistentLogs:       c.persistentLogs,
 
 		DebugScheduler:         c.debugScheduler,
+		BackupPause:            os.Getenv(c.svc.EnvName("BLINKDISK_BACKUP_PAUSE")),
 		MinMaintenanceInterval: c.minMaintenanceInterval,
 		DisableCSRFTokenChecks: c.disableCSRFTokenChecks,
 
@@ -209,6 +210,10 @@ func (c *commandServerStart) run(ctx context.Context) (reterr error) {
 	opts, err := c.serverStartOptions(ctx)
 	if err != nil {
 		return err
+	}
+
+	if os.Getenv(c.svc.EnvName("BLINKDISK_BACKUP_EVENTS")) == "1" {
+		opts.BackupEventWriter = c.out.stderr()
 	}
 
 	srv, err := server.New(ctx, opts)
