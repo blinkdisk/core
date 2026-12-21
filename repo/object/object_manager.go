@@ -30,12 +30,12 @@ type Reader interface {
 type contentReader interface {
 	ContentInfo(ctx context.Context, contentID content.ID) (content.Info, error)
 	GetContent(ctx context.Context, contentID content.ID) ([]byte, error)
-	PrefetchContents(ctx context.Context, contentIDs []content.ID, prefetchHint string) []content.ID
 }
 
 type contentManager interface {
 	contentReader
 
+	PrefetchContents(ctx context.Context, contentIDs []content.ID, prefetchHint string) []content.ID
 	SupportsContentCompression() bool
 	WriteContent(ctx context.Context, data gather.Bytes, prefix content.IDPrefix, comp compression.HeaderID) (content.ID, error)
 }

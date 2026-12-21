@@ -25,6 +25,7 @@ import (
 	"github.com/kopia/kopia/internal/contentlog"
 	"github.com/kopia/kopia/internal/contentlog/logparam"
 	"github.com/kopia/kopia/internal/iocopy"
+	"github.com/kopia/kopia/internal/listcache"
 	"github.com/kopia/kopia/internal/timetrack"
 	"github.com/kopia/kopia/internal/workshare"
 	"github.com/kopia/kopia/repo"
@@ -754,17 +755,31 @@ func findCachedEntry(ctx context.Context, entryRelativePath string, entry fs.Ent
 	return nil
 }
 
-func (u *Uploader) maybeIgnoreCachedEntry(ctx context.Context, ent fs.Entry) fs.Entry {
-	if h, ok := ent.(object.HasObjectID); ok {
-		if 100*rand.Float64() < u.ForceHashPercentage { //nolint:gosec
-			uploadLog(ctx).Debugw("re-hashing cached object", "oid", h.ObjectID())
-			return nil
-		}
-
-		return ent
+func (u *Uploader) reusableEntry(ctx context.Context, ent fs.Entry) (fs.Entry, error) {
+	h, ok := ent.(object.HasObjectID)
+	if !ok {
+		return nil, nil
 	}
 
-	return nil
+	if 100*rand.Float64() < u.ForceHashPercentage { //nolint:gosec
+		uploadLog(ctx).Debugw("re-hashing cached object", "oid", h.ObjectID())
+		return nil, nil
+	}
+
+	// Direct repositories (including CloudBlink) keep a local content index.
+	// A gRPC repository would require a network round trip for every chunk.
+	if dr, ok := u.repo.(repo.DirectRepository); ok {
+		reusable, err := object.CanReuse(ctx, dr.ContentReader(), h.ObjectID())
+		if err != nil {
+			return nil, errors.Wrap(err, "checking previous snapshot reference")
+		}
+
+		if !reusable {
+			return nil, nil
+		}
+	}
+
+	return ent, nil
 }
 
 func (u *Uploader) effectiveParallelFileReads(pol *policy.Policy) int {
@@ -850,7 +865,12 @@ func (u *Uploader) processSingle(
 
 	if _, ok := entry.(fs.Directory); !ok {
 		// See if we had this name during either of previous passes.
-		if cachedEntry := u.maybeIgnoreCachedEntry(ctx, findCachedEntry(ctx, entryRelativePath, entry, prevDirs, policyTree)); cachedEntry != nil {
+		cachedEntry, err := u.reusableEntry(ctx, findCachedEntry(ctx, entryRelativePath, entry, prevDirs, policyTree))
+		if err != nil {
+			return err
+		}
+
+		if cachedEntry != nil {
 			atomic.AddInt32(&u.stats.CachedFiles, 1)
 			atomic.AddInt64(&u.stats.TotalFileSize, cachedEntry.Size())
 			u.Progress.CachedFile(entryRelativePath, cachedEntry.Size())
@@ -1267,7 +1287,8 @@ func (u *Uploader) Upload(
 
 	ctx = contentlog.WithParams(ctx, logparam.String("span:upload", contentlog.HashSpanID(sourceInfo.String())))
 
-	if dr, ok := u.repo.(repo.DirectRepository); ok {
+	dr, direct := u.repo.(repo.DirectRepository)
+	if direct {
 		log := dr.LogManager().NewLogger("uploader")
 
 		contentlog.Log(ctx, log, "uploading started")
@@ -1281,6 +1302,13 @@ func (u *Uploader) Upload(
 
 	if u.CheckpointInterval > MaximumCheckpointInterval {
 		return nil, errors.Errorf("checkpoint interval cannot be greater than %v", MaximumCheckpointInterval)
+	}
+
+	// Both the in-memory index and cached lists of index blobs can be stale.
+	if direct && len(previousManifests) > 0 {
+		if err := dr.Refresh(listcache.WithForcedRefresh(ctx)); err != nil {
+			return nil, errors.Wrap(err, "refreshing content index before incremental backup")
+		}
 	}
 
 	parallel := u.effectiveParallelFileReads(policyTree.EffectivePolicy())

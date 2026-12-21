@@ -35,6 +35,29 @@ func VerifyObject(ctx context.Context, cr contentReader, oid ID) ([]content.ID, 
 	return tracker.contentIDs(), nil
 }
 
+// CanReuse checks the index entries needed by an incremental backup. It reads
+// indirect objects' chunk lists but does not download the file data. Unlike a
+// restore, a new snapshot must not rely on content marked for deletion.
+func CanReuse(ctx context.Context, cr contentReader, oid ID) (bool, error) {
+	err := iterateBackingContents(ctx, cr, oid, nil, func(cid content.ID) error {
+		info, err := cr.ContentInfo(ctx, cid)
+		if err != nil {
+			return errors.Wrap(err, "checking cached content")
+		}
+
+		if info.Deleted {
+			return content.ErrContentNotFound
+		}
+
+		return nil
+	})
+	if errors.Is(err, content.ErrContentNotFound) || errors.Is(err, ErrObjectNotFound) {
+		return false, nil
+	}
+
+	return err == nil, err
+}
+
 type objectReader struct {
 	// objectReader implements io.Reader, but needs context to read from repository
 	ctx context.Context //nolint:containedctx
@@ -251,7 +274,9 @@ func iterateBackingContents(ctx context.Context, r contentReader, oid ID, tracke
 			return err
 		}
 
-		tracker.addContentID(contentID)
+		if tracker != nil {
+			tracker.addContentID(contentID)
+		}
 
 		return nil
 	}
