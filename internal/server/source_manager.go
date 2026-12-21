@@ -14,6 +14,7 @@ import (
 	"github.com/kopia/kopia/internal/clock"
 	"github.com/kopia/kopia/internal/serverapi"
 	"github.com/kopia/kopia/internal/uitask"
+	"github.com/kopia/kopia/internal/vaultmaintenance"
 	"github.com/kopia/kopia/notification/notifydata"
 	"github.com/kopia/kopia/repo"
 	"github.com/kopia/kopia/snapshot"
@@ -43,7 +44,8 @@ type sourceManagerServerInterface interface {
 type sourceManager struct {
 	upload.NullUploadProgress
 
-	server sourceManagerServerInterface
+	server           sourceManagerServerInterface
+	vaultMaintenance *vaultmaintenance.Manager
 
 	src              snapshot.SourceInfo
 	rep              repo.Repository
@@ -217,6 +219,9 @@ func (s *sourceManager) start(ctx context.Context, isLocal bool) {
 	s.refreshStatus(ctx)
 
 	if isLocal {
+		if outcome != nil && outcome.Status == "SUCCESS" && s.vaultMaintenance != nil && s.src.UserName == s.rep.ClientOptions().Username {
+			s.vaultMaintenance.BackupSucceeded(ctx)
+		}
 		s.loadResumeMarker(ctx)
 	}
 
@@ -709,6 +714,7 @@ func newSourceManager(src snapshot.SourceInfo, server *Server, rep repo.Reposito
 		backupPause:      server.backupPause,
 		rep:              rep,
 		server:           server,
+		vaultMaintenance: server.vaultMaintenance,
 		state:            "UNKNOWN",
 		closed:           make(chan struct{}),
 		snapshotRequests: make(chan struct{}, 1),

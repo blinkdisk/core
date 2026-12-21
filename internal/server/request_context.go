@@ -23,6 +23,8 @@ type serverInterface interface {
 	getAuthorizer() auth.Authorizer
 	getAuthenticator() auth.Authenticator
 	getOptions() *Options
+	getMaintenance(rep repo.Repository) *srvMaintenance
+	beginMaintenanceRequest(rep repo.Repository) *srvMaintenance
 	snapshotAllSourceManagers() map[snapshot.SourceInfo]*sourceManager
 	backupsPaused() bool
 	setBackupPause(ctx context.Context, change backupPauseChange) backupPauseChange

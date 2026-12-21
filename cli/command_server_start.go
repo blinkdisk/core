@@ -171,6 +171,8 @@ func (c *commandServerStart) serverStartOptions(ctx context.Context) (*server.Op
 		PersistentLogs:       c.persistentLogs,
 
 		DebugScheduler:         c.debugScheduler,
+		VaultID:                os.Getenv(c.svc.EnvName("BLINKDISK_VAULT_ID")),
+		VaultProvider:          os.Getenv(c.svc.EnvName("BLINKDISK_VAULT_PROVIDER")),
 		BackupPause:            os.Getenv(c.svc.EnvName("BLINKDISK_BACKUP_PAUSE")),
 		MinMaintenanceInterval: c.minMaintenanceInterval,
 		DisableCSRFTokenChecks: c.disableCSRFTokenChecks,

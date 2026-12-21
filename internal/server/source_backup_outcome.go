@@ -142,6 +142,9 @@ func (s *sourceManager) recordBackupOutcome(ctx context.Context, task uitask.Inf
 		userLog(ctx).Errorf("unable to persist backup outcome for %v: %v", s.src, err)
 	}
 	s.outcomeStore.notify(ctx, outcome.Status, outcome.ID)
+	if s.vaultMaintenance != nil && outcome.Status == "SUCCESS" && s.src.Host == s.rep.ClientOptions().Hostname && s.src.UserName == s.rep.ClientOptions().Username {
+		s.vaultMaintenance.BackupSucceeded(ctx)
+	}
 }
 
 func (s *sourceManager) removeBackupOutcome(ctx context.Context) {
