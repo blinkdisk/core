@@ -97,6 +97,10 @@ func Disconnect(ctx context.Context, configFile string) error {
 		}
 	}
 
+	if err := os.RemoveAll(ospath.SafeLongFilename(configFile + ".backup-outcomes")); err != nil {
+		log(ctx).Errorf("unable to remove backup outcomes: %v", err)
+	}
+
 	maintenanceLock := configFile + ".mlock"
 	if err := os.RemoveAll(maintenanceLock); err != nil {
 		log(ctx).Error("unable to remove maintenance lock file", maintenanceLock)
